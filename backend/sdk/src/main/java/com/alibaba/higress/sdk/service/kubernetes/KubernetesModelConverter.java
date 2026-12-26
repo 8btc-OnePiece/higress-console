@@ -1427,7 +1427,7 @@ public class KubernetesModelConverter {
             setMethodAnnotation(metadata, route.getMethods());
         }
 
-        fillIngressRewriteConfig(metadata, route.getPath(), route.getRewrite());
+        fillIngressRewriteConfig(metadata, route, route.getRewrite());
         fillIngressProxyNextUpstreamConfig(metadata, route.getProxyNextUpstream());
         if (route.getHeaderControl() != null) {
             boolean enabled = !Boolean.FALSE.equals(route.getHeaderControl().getEnabled());
@@ -1444,7 +1444,8 @@ public class KubernetesModelConverter {
         }
     }
 
-    private void fillIngressRewriteConfig(V1ObjectMeta metadata, RoutePredicate pathPredicate, RewriteConfig rewrite) {
+    private void fillIngressRewriteConfig(V1ObjectMeta metadata, Route route, RewriteConfig rewrite) {
+        RoutePredicate pathPredicate = route.getPath();
         if (rewrite == null) {
             return;
         }
@@ -1453,7 +1454,9 @@ public class KubernetesModelConverter {
             Boolean.toString(enabled));
         if (StringUtils.isNotEmpty(rewrite.getPath())) {
             String rewriteAnnotation = KubernetesConstants.Annotation.REWRITE_PATH_KEY;
-            if (pathPredicate.getPredicateType() == RoutePredicateTypeEnum.REGULAR) {
+            if (pathPredicate.getPredicateType() == RoutePredicateTypeEnum.REGULAR
+                || (route.getCustomLabels() != null && "true".equals(route.getCustomLabels().get("wujie.ai/enterprise-model-route"))
+                    && "/v1-ent".equals(pathPredicate.getMatchValue()))) {
                 rewriteAnnotation = KubernetesConstants.Annotation.REWRITE_TARGET_KEY;
             }
             setFunctionalAnnotation(metadata, rewriteAnnotation, rewrite.getPath(), enabled);
