@@ -1455,8 +1455,8 @@ public class KubernetesModelConverter {
         if (StringUtils.isNotEmpty(rewrite.getPath())) {
             String rewriteAnnotation = KubernetesConstants.Annotation.REWRITE_PATH_KEY;
             if (pathPredicate.getPredicateType() == RoutePredicateTypeEnum.REGULAR
-                || (route.getCustomLabels() != null && "true".equals(route.getCustomLabels().get("wujie.ai/enterprise-model-route"))
-                    && "/v1-ent".equals(pathPredicate.getMatchValue()))) {
+                || route.getCustomLabels() != null && "true".equals(route.getCustomLabels().get("wujie.ai/enterprise-model-route"))
+                    && "/v1-ent".equals(pathPredicate.getMatchValue())) {
                 rewriteAnnotation = KubernetesConstants.Annotation.REWRITE_TARGET_KEY;
             }
             setFunctionalAnnotation(metadata, rewriteAnnotation, rewrite.getPath(), enabled);

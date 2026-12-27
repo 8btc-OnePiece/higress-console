@@ -115,8 +115,8 @@ final class EnterpriseRouteGuard {
             }
             if ("matpool".equals(upstream.getProvider())) {
                 Map<String, String> mapping = upstream.getModelMapping();
-                if (mapping == null || (!text(mapping.get("*")) && (CollectionUtils.isEmpty(route.getModelPredicates())
-                    || route.getModelPredicates().stream().anyMatch(p -> !text(mapping.get(p.getMatchValue())))))) {
+                if (mapping == null || !text(mapping.get("*")) && (CollectionUtils.isEmpty(route.getModelPredicates())
+                    || route.getModelPredicates().stream().anyMatch(p -> !text(mapping.get(p.getMatchValue()))))) {
                     throw new ValidationException("Map each enterprise model name to its Matpool model before enabling traffic");
                 }
                 service = services.get(i).getName();
@@ -187,8 +187,8 @@ final class EnterpriseRouteGuard {
             if (rule.getIngress() == null || !rule.getIngress().contains(ingress)) {
                 continue;
             }
-            if (CollectionUtils.isNotEmpty(rule.getDomain()) || (CollectionUtils.isNotEmpty(rule.getService())
-                && (service == null || !rule.getService().equals(Collections.singletonList(service))))) {
+            if (CollectionUtils.isNotEmpty(rule.getDomain()) || CollectionUtils.isNotEmpty(rule.getService())
+                && (service == null || !rule.getService().equals(Collections.singletonList(service)))) {
                 continue;
             }
             if (result != null) {
