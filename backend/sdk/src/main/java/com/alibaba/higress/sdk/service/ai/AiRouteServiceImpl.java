@@ -56,6 +56,7 @@ import com.alibaba.higress.sdk.model.ai.AiRouteFallbackStrategy;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.route.KeyedRoutePredicate;
 import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
+import com.alibaba.higress.sdk.model.route.RewriteConfig;
 import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.RoutePredicateTypeEnum;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
@@ -642,7 +643,8 @@ public class AiRouteServiceImpl implements AiRouteService {
         wasmPluginInstanceService.addOrUpdate(instance);
     }
 
-    private Route buildRoute(String routeName, AiRoute aiRoute) {
+    @VisibleForTesting
+    Route buildRoute(String routeName, AiRoute aiRoute) {
         Route route = new Route();
         route.setName(routeName);
         route.setPath(Optional.ofNullable(aiRoute.getPathPredicate()).orElse(DEFAULT_PATH_PREDICATE));
@@ -675,6 +677,9 @@ public class AiRouteServiceImpl implements AiRouteService {
         route.setProxyNextUpstream(aiRoute.getProxyNextUpstream());
         route.setCustomConfigs(aiRoute.getCustomConfigs());
         route.setCustomLabels(aiRoute.getCustomLabels());
+        if (managed(aiRoute)) {
+            route.setRewrite(RewriteConfig.builder().enabled(true).path("/v1").build());
+        }
 
         return route;
     }

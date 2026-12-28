@@ -12,6 +12,8 @@
  */
 package com.alibaba.higress.sdk.service.ai;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.Mockito.mock;
@@ -29,6 +31,7 @@ import com.alibaba.higress.sdk.exception.ValidationException;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
+import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesClientService;
 import io.kubernetes.client.openapi.models.V1Ingress;
@@ -41,6 +44,17 @@ import com.google.common.collect.ImmutableMap;
 import io.kubernetes.client.openapi.ApiException;
 
 class EnterpriseRouteGuardTest {
+    @Test
+    void buildRouteRewritesOnlyManagedEnterprisePaths() {
+        AiRouteServiceImpl service = mock(AiRouteServiceImpl.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        AiRoute route = new AiRoute();
+        route.setName("enterprise-jwt-glm");
+        route.setPathPredicate(new RoutePredicate("PRE", "/v1-ent", false));
+        assertNull(service.buildRoute(NAME, route).getRewrite());
+        route.setCustomLabels(Collections.singletonMap("wujie.ai/enterprise-model-route", "true"));
+        assertEquals("/v1", service.buildRoute(NAME, route).getRewrite().getPath());
+    }
+
     private static final String NAME = "ai-route-enterprise-jwt-glm-5.3-flash.internal";
     private final KubernetesClientService kube = mock(KubernetesClientService.class);
     private final AiRoute route = new AiRoute();
