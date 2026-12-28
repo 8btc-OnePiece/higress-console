@@ -308,7 +308,7 @@ final class EnterpriseMatpoolBindings {
 
     void write(List<V1alpha1WasmPlugin> changes) throws ApiException {
         for (V1alpha1WasmPlugin plugin : changes) {
-            kube.replaceWasmPlugin(plugin);
+            kube.replaceWasmPluginPreservingMetadata(plugin);
         }
     }
 
