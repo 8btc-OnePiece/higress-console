@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import com.alibaba.higress.sdk.exception.ResourceConflictException;
 import com.alibaba.higress.sdk.exception.BusinessException;
 import com.alibaba.higress.sdk.exception.ValidationException;
+import com.alibaba.higress.sdk.model.ai.AiModelPredicate;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
@@ -53,6 +54,14 @@ class EnterpriseRouteGuardTest {
         assertNull(service.buildRoute(NAME, route).getRewrite());
         route.setCustomLabels(Collections.singletonMap("wujie.ai/enterprise-model-route", "true"));
         assertEquals("/v1", service.buildRoute(NAME, route).getRewrite().getPath());
+        AiModelPredicate lower = new AiModelPredicate();
+        lower.setMatchType("EQUAL");
+        lower.setMatchValue("glm-5.3");
+        AiModelPredicate upper = new AiModelPredicate();
+        upper.setMatchType("EQUAL");
+        upper.setMatchValue("GLM-5.3");
+        route.setModelPredicates(Arrays.asList(lower, upper));
+        assertEquals("^(glm-5\\.3|GLM-5\\.3)$", service.buildRoute(NAME, route).getHeaders().get(0).getMatchValue());
     }
 
     private static final String NAME = "ai-route-enterprise-jwt-glm-5.3-flash.internal";

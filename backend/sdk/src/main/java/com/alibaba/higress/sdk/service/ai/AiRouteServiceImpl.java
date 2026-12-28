@@ -663,7 +663,8 @@ public class AiRouteServiceImpl implements AiRouteService {
                 headerRoutePredicate.setMatchValue(modelPredicate.getMatchValue());
             } else {
                 headerRoutePredicate.setMatchType(RoutePredicateTypeEnum.REGULAR.toString());
-                headerRoutePredicate.setMatchValue(buildModelRoutingHeaderRegex(modelPredicates));
+                String regex = buildModelRoutingHeaderRegex(modelPredicates);
+                headerRoutePredicate.setMatchValue(managed(aiRoute) ? regex + "$" : regex);
             }
             headerPredicates.add(headerRoutePredicate);
         }
