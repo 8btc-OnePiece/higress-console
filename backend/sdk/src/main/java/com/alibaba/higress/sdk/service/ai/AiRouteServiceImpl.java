@@ -487,7 +487,7 @@ public class AiRouteServiceImpl implements AiRouteService {
         setUpstreams(route, aiRoute.getUpstreams());
         saveRoute(route);
         writeModelRouterResources(aiRoute.getModelPredicates());
-        writeModelMappingResources(routeName, aiRoute.getUpstreams());
+        writeModelMappingResources(routeName, aiRoute.getUpstreams(), managed(aiRoute));
         writeAiStatisticsResources(routeName);
     }
 
@@ -547,7 +547,7 @@ public class AiRouteServiceImpl implements AiRouteService {
                 "Error occurs when writing the fallback EnvoyFilter for AI route: " + aiRoute.getName(), e);
         }
 
-        writeModelMappingResources(fallbackRouteName, fallbackUpStreams);
+        writeModelMappingResources(fallbackRouteName, fallbackUpStreams, false);
         writeAiStatisticsResources(fallbackRouteName);
     }
 
@@ -582,7 +582,7 @@ public class AiRouteServiceImpl implements AiRouteService {
         wasmPluginInstanceService.addOrUpdate(instance);
     }
 
-    private void writeModelMappingResources(String routeName, List<AiUpstream> upstreams) {
+    private void writeModelMappingResources(String routeName, List<AiUpstream> upstreams, boolean enterprise) {
         if (CollectionUtils.isEmpty(upstreams)) {
             wasmPluginInstanceService.delete(WasmPluginInstanceScope.ROUTE, routeName, BuiltInPluginName.MODEL_MAPPER,
                 true);
@@ -616,9 +616,16 @@ public class AiRouteServiceImpl implements AiRouteService {
                 instance.setConfigurations(configurations);
             }
 
-            configurations.put(ModelMapperConfig.MODEL_MAPPING, new HashMap<>(upstream.getModelMapping()));
+            configureModelMapping(configurations, upstream, enterprise);
 
             wasmPluginInstanceService.addOrUpdate(instance);
+        }
+    }
+
+    static void configureModelMapping(Map<String, Object> configurations, AiUpstream upstream, boolean enterprise) {
+        configurations.put(ModelMapperConfig.MODEL_MAPPING, new HashMap<>(upstream.getModelMapping()));
+        if (enterprise && "matpool".equals(upstream.getProvider())) {
+            configurations.putIfAbsent("enableOnPathSuffix", Arrays.asList("/chat/completions", "/responses"));
         }
     }
 

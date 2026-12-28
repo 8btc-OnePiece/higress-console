@@ -21,7 +21,9 @@ import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
@@ -45,6 +47,25 @@ import com.google.common.collect.ImmutableMap;
 import io.kubernetes.client.openapi.ApiException;
 
 class EnterpriseRouteGuardTest {
+    @Test
+    void onlyManagedMatpoolMappingsDefaultToBothProtocols() {
+        AiUpstream upstream = new AiUpstream();
+        upstream.setModelMapping(Collections.singletonMap("*", "GPT-6.2-Sol"));
+        Map<String, Object> config = new HashMap<>();
+        upstream.setProvider("tuzi");
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        assertNull(config.get("enableOnPathSuffix"));
+        upstream.setProvider("matpool");
+        AiRouteServiceImpl.configureModelMapping(config, upstream, false);
+        assertNull(config.get("enableOnPathSuffix"));
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        assertEquals(Arrays.asList("/chat/completions", "/responses"), config.get("enableOnPathSuffix"));
+        assertEquals(upstream.getModelMapping(), config.get("modelMapping"));
+        config.put("enableOnPathSuffix", Collections.singletonList("/custom"));
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        assertEquals(Collections.singletonList("/custom"), config.get("enableOnPathSuffix"));
+    }
+
     @Test
     void buildRouteRewritesOnlyManagedEnterprisePaths() {
         AiRouteServiceImpl service = mock(AiRouteServiceImpl.class, org.mockito.Mockito.CALLS_REAL_METHODS);
