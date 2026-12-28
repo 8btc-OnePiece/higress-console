@@ -16,13 +16,18 @@ import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -82,6 +87,8 @@ public class AiRouteServiceImpl implements AiRouteService {
 
     private static final String ENTERPRISE_LABEL = "wujie.ai/enterprise-model-route";
     private static final String ENTERPRISE_PREFIX = "enterprise-jwt-";
+    private static final Set<String> MATPOOL_PLUGINS = Collections.unmodifiableSet(
+        new HashSet<>(Arrays.asList(EnterpriseMatpoolBindings.PROXY, EnterpriseMatpoolBindings.REPORT)));
 
     private static final String AI_ROUTE_AUTO_ENABLE_AI_STATS_ENV_KEY = "AI_ROUTE_AUTO_ENABLE_AI_STATS";
     private static final String AI_ROUTE_AUTO_ENABLE_MODEL_ROUTER_ENV_KEY = "AI_ROUTE_AUTO_ENABLE_MODEL_ROUTER";
@@ -145,8 +152,12 @@ public class AiRouteServiceImpl implements AiRouteService {
     }
 
     private static boolean managed(AiRoute route) {
-        return route != null && route.getName().startsWith(ENTERPRISE_PREFIX) && route.getCustomLabels() != null
+        return route != null && enterpriseCandidate(route.getName()) && route.getCustomLabels() != null
             && "true".equals(route.getCustomLabels().get(ENTERPRISE_LABEL));
+    }
+
+    private static boolean enterpriseCandidate(String name) {
+        return name != null && name.startsWith(ENTERPRISE_PREFIX);
     }
 
     private static AiModelPredicate exactModel(String model) {
@@ -229,14 +240,18 @@ public class AiRouteServiceImpl implements AiRouteService {
 
     @Override
     public AiRoute ensureEnterprise(String model, List<AiUpstream> upstreams, String ingressVersion) {
-        String name = enterpriseName(model);
+        AiRoute route = new AiRoute();
+        route.setName(enterpriseName(model));
+        route.setUpstreams(upstreams);
+        return createEnterprise(model, route, ingressVersion);
+    }
+
+    private AiRoute createEnterprise(String model, AiRoute route, String ingressVersion) {
+        String name = route.getName();
         return withEnterpriseLock(name, () -> {
             if (query(name) != null) {
                 throw new ResourceConflictException();
             }
-            AiRoute route = new AiRoute();
-            route.setName(name);
-            route.setUpstreams(upstreams);
             setEnterpriseFields(route, model);
             V1Ingress existing = readEnterpriseIngress(name);
             if (existing == null && ingressVersion != null || existing != null && (StringUtils.isBlank(ingressVersion)
@@ -249,22 +264,24 @@ public class AiRouteServiceImpl implements AiRouteService {
             fillDefaultValues(route);
             String ingressName = buildRouteResourceName(name);
             List<UpstreamService> services = servicesFor(route);
-            EnterpriseRouteGuard.check(kubernetesClientService, ingressName, services, route);
             if (previous != null) {
                 EnterpriseRouteGuard.verifyMappings(kubernetesClientService, ingressName, services, route);
-                Route forwarding = buildRoute(ingressName, route);
-                setUpstreams(forwarding, route.getUpstreams());
-                forwarding.setVersion(previous.getVersion());
-                routeService.update(forwarding);
+            }
+            boolean enabled = !Boolean.FALSE.equals(route.getEnabled());
+            Route published = null;
+            if (enabled) {
+                published = publishEnterprise(route, services, previous, previous == null);
             } else {
-                writeAiRouteResources(route);
+                stopEnterprise(ingressName, previous);
+                EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
             }
             V1ConfigMap configMap = kubernetesModelConverter.aiRoute2ConfigMap(route);
             try {
                 return configMap2AiRoute(kubernetesClientService.createConfigMap(configMap));
             } catch (ApiException e) {
-                if (previous == null) {
-                    rollbackEnterpriseRoute(ingressName);
+                if (previous == null && published != null && e.getCode() >= 400 && e.getCode() < 500
+                    && e.getCode() != HttpStatus.CONFLICT) {
+                    rollbackEnterpriseRoute(ingressName, published);
                 }
                 if (e.getCode() == HttpStatus.CONFLICT) {
                     throw new ResourceConflictException();
@@ -283,30 +300,79 @@ public class AiRouteServiceImpl implements AiRouteService {
                 || !model.equals(enterpriseModel(current))) {
                 throw new ResourceConflictException();
             }
-            V1Ingress ingress = readEnterpriseIngress(name);
-            if (ingress != null) {
-                Route live = checkedIngress(ingress, current);
-                try {
-                    kubernetesClientService.deleteIngress(buildRouteResourceName(name), live.getVersion());
-                } catch (ApiException e) {
-                    if (e.getCode() == HttpStatus.CONFLICT) {
-                        throw new ResourceConflictException();
-                    }
-                    throw new BusinessException("Unable to remove enterprise forwarding", e);
-                }
-                requireIngressRemoved(kubernetesClientService, buildRouteResourceName(name));
+            deleteEnterpriseLocked(current);
+            return null;
+        });
+    }
+
+    private void deleteEnterpriseLocked(AiRoute current) {
+        enterpriseModel(current);
+        if (StringUtils.isBlank(current.getVersion())) {
+            throw new ResourceConflictException();
+        }
+        String name = current.getName();
+        String ingressName = buildRouteResourceName(name);
+        V1Ingress ingress = readEnterpriseIngress(name);
+        stopEnterprise(ingressName, ingress == null ? null : checkedIngress(ingress, current));
+        cleanupEnterprise(ingressName);
+        try {
+            kubernetesClientService.deleteConfigMap(kubernetesModelConverter.aiRouteName2ConfigMapName(name),
+                current.getVersion());
+        } catch (ApiException e) {
+            if (e.getCode() == HttpStatus.CONFLICT) {
+                throw new ResourceConflictException();
             }
-            wasmPluginInstanceService.deleteAll(WasmPluginInstanceScope.ROUTE, buildRouteResourceName(name));
+            throw new BusinessException("Unable to delete enterprise AI route", e);
+        }
+    }
+
+    private void stopEnterprise(String ingressName, Route live) {
+        if (live != null) {
+            if (StringUtils.isBlank(live.getVersion())) {
+                throw new ResourceConflictException();
+            }
             try {
-                kubernetesClientService.deleteConfigMap(kubernetesModelConverter.aiRouteName2ConfigMapName(name), version);
+                kubernetesClientService.deleteIngress(ingressName, live.getVersion());
             } catch (ApiException e) {
                 if (e.getCode() == HttpStatus.CONFLICT) {
                     throw new ResourceConflictException();
                 }
-                throw new BusinessException("Unable to delete enterprise AI route", e);
+                throw new BusinessException("Unable to remove enterprise forwarding", e);
             }
-            return null;
-        });
+        }
+        requireIngressRemoved(kubernetesClientService, ingressName);
+    }
+
+    private void cleanupEnterprise(String ingressName) {
+        EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
+        wasmPluginInstanceService.deleteAll(Collections.singletonMap(WasmPluginInstanceScope.ROUTE, ingressName),
+            MATPOOL_PLUGINS);
+    }
+
+    private Route publishEnterprise(AiRoute route, List<UpstreamService> services, Route previous, boolean writeMapping) {
+        String ingressName = buildRouteResourceName(route.getName());
+        EnterpriseRouteGuard.prepare(kubernetesClientService, ingressName, services, route);
+        if (writeMapping) {
+            writeModelRouterResources(route.getModelPredicates());
+            writeModelMappingResources(ingressName, route.getUpstreams(), true);
+            writeAiStatisticsResources(ingressName);
+        }
+        EnterpriseRouteGuard.check(kubernetesClientService, ingressName, services, route);
+        Route forwarding = buildRoute(ingressName, route);
+        forwarding.setServices(services.stream().filter(service -> service.getWeight() > 0)
+            .collect(Collectors.toList()));
+        Route published;
+        if (previous == null) {
+            published = routeService.add(forwarding);
+        } else {
+            forwarding.setVersion(previous.getVersion());
+            published = routeService.update(forwarding);
+        }
+        if (route.getUpstreams().stream().noneMatch(upstream -> "matpool".equals(upstream.getProvider())
+            && upstream.getWeight() > 0)) {
+            EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
+        }
+        return published;
     }
 
     private List<UpstreamService> servicesFor(AiRoute route) {
@@ -320,18 +386,12 @@ public class AiRouteServiceImpl implements AiRouteService {
         return services;
     }
 
-    private void rollbackEnterpriseRoute(String ingressName) {
+    private void rollbackEnterpriseRoute(String ingressName, Route published) {
         try {
-            kubernetesClientService.deleteIngress(ingressName);
-            try {
-                requireIngressRemoved(kubernetesClientService, ingressName);
-            } catch (BusinessException e) {
-                log.error("Enterprise route rollback is still pending; preserving plugin binding for {}", ingressName);
-                return;
-            }
-            wasmPluginInstanceService.deleteAll(WasmPluginInstanceScope.ROUTE, ingressName);
-        } catch (ApiException e) {
-            log.error("Unable to roll back enterprise route {} after ConfigMap creation failed", ingressName, e);
+            stopEnterprise(ingressName, published);
+            cleanupEnterprise(ingressName);
+        } catch (RuntimeException e) {
+            log.error("Enterprise route rollback incomplete for {}; retry or inspect route state", ingressName);
         }
     }
 
@@ -370,8 +430,12 @@ public class AiRouteServiceImpl implements AiRouteService {
 
     @Override
     public AiRoute add(AiRoute route) {
+        if (managed(route)) {
+            return createEnterprise(enterpriseModel(route), route, null);
+        }
         return withRouteLock(route.getName(), () -> {
-            if (query(route.getName()) != null) {
+            if (query(route.getName()) != null || enterpriseCandidate(route.getName())
+                && isManagedIngress(readEnterpriseIngress(route.getName()))) {
                 throw new ResourceConflictException();
             }
             return addLocked(route);
@@ -423,6 +487,16 @@ public class AiRouteServiceImpl implements AiRouteService {
     @Override
     public void delete(String routeName) {
         withRouteLock(routeName, () -> {
+            if (enterpriseCandidate(routeName)) {
+                AiRoute current = query(routeName);
+                if (managed(current)) {
+                    deleteEnterpriseLocked(current);
+                    return null;
+                }
+                if (isManagedIngress(readEnterpriseIngress(routeName))) {
+                    throw new ResourceConflictException();
+                }
+            }
             deleteLocked(routeName);
             return null;
         });
@@ -437,6 +511,11 @@ public class AiRouteServiceImpl implements AiRouteService {
         } catch (ApiException e) {
             throw new BusinessException("Error occurs when deleting the ConfigMap with name: " + configMapName, e);
         }
+    }
+
+    private static boolean isManagedIngress(V1Ingress ingress) {
+        return ingress != null && ingress.getMetadata() != null
+            && "true".equals(MapUtils.getString(ingress.getMetadata().getLabels(), ENTERPRISE_LABEL));
     }
 
     @Override
@@ -469,7 +548,66 @@ public class AiRouteServiceImpl implements AiRouteService {
         return current;
     }
 
+    private AiRoute updateEnterprise(AiRoute route, AiRoute current) {
+        if (StringUtils.isBlank(route.getVersion()) || !route.getVersion().equals(current.getVersion())) {
+            throw new ResourceConflictException();
+        }
+        setEnterpriseFields(route, enterpriseModel(current));
+        if (route.getUpstreams().size() != current.getUpstreams().size() || route.getUpstreams().stream().anyMatch(
+            upstream -> current.getUpstreams().stream().noneMatch(existing ->
+                upstream.getProvider().equals(existing.getProvider())
+                    && Objects.equals(upstream.getModelMapping(), existing.getModelMapping())))) {
+            throw new ValidationException("Enterprise route edits may change weights and enabled state, not providers or mappings");
+        }
+        if (route.getEnabled() == null) {
+            route.setEnabled(current.getEnabled());
+        }
+        route.setProxyNextUpstream(current.getProxyNextUpstream());
+        fillDefaultValues(route);
+        String ingressName = buildRouteResourceName(route.getName());
+        V1Ingress ingress = readEnterpriseIngress(route.getName());
+        Route live = ingress == null ? null : checkedIngress(ingress, current);
+        if (Boolean.FALSE.equals(route.getEnabled())) {
+            stopEnterprise(ingressName, live);
+            EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
+        } else {
+            List<UpstreamService> services = servicesFor(route);
+            if (live != null) {
+                EnterpriseRouteGuard.verifyMappings(kubernetesClientService, ingressName, services, route);
+            }
+            publishEnterprise(route, services, live, live == null);
+        }
+        return replaceRouteConfig(route);
+    }
+
+    private AiRoute replaceRouteConfig(AiRoute route) {
+        V1ConfigMap configMap = kubernetesModelConverter.aiRoute2ConfigMap(route);
+        V1ConfigMap updatedConfigMap;
+        try {
+            updatedConfigMap = kubernetesClientService.replaceConfigMap(configMap);
+        } catch (ApiException e) {
+            if (e.getCode() == HttpStatus.CONFLICT) {
+                throw new ResourceConflictException();
+            }
+            throw new BusinessException(
+                "Error occurs when replacing the ConfigMap generated by AI route: " + route.getName(), e);
+        }
+
+        return configMap2AiRoute(updatedConfigMap);
+    }
+
     private AiRoute updateLocked(AiRoute route, AiRoute current) {
+        if (managed(current)) {
+            try {
+                return updateEnterprise(route, current);
+            } catch (RuntimeException e) {
+                restoreDisabledOnFailure(current, e);
+                throw e;
+            }
+        }
+        if (managed(route) || enterpriseCandidate(route.getName()) && isManagedIngress(readEnterpriseIngress(route.getName()))) {
+            throw new ResourceConflictException();
+        }
         fillDefaultValues(route);
         try {
             reconcileRouteResources(route);

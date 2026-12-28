@@ -14,6 +14,7 @@ package com.alibaba.higress.sdk.service;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.alibaba.higress.sdk.model.WasmPluginInstance;
 import com.alibaba.higress.sdk.model.WasmPluginInstanceScope;
@@ -49,4 +50,6 @@ public interface WasmPluginInstanceService {
     void deleteAll(WasmPluginInstanceScope scope, String target);
 
     void deleteAll(Map<WasmPluginInstanceScope, String> targets);
+
+    void deleteAll(Map<WasmPluginInstanceScope, String> targets, Set<String> excludedResources);
 }
