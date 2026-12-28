@@ -16,7 +16,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
@@ -26,18 +30,27 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import com.alibaba.higress.sdk.exception.ResourceConflictException;
 import com.alibaba.higress.sdk.exception.BusinessException;
 import com.alibaba.higress.sdk.exception.ValidationException;
+import com.alibaba.higress.sdk.model.Route;
+import com.alibaba.higress.sdk.model.WasmPluginInstance;
 import com.alibaba.higress.sdk.model.ai.AiModelPredicate;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
 import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
+import com.alibaba.higress.sdk.service.RouteService;
+import com.alibaba.higress.sdk.service.WasmPluginInstanceService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesClientService;
+import com.alibaba.higress.sdk.service.kubernetes.KubernetesModelConverter;
+import com.alibaba.higress.sdk.service.kubernetes.crd.istio.V1alpha3EnvoyFilter;
+import io.kubernetes.client.openapi.models.V1ConfigMap;
 import io.kubernetes.client.openapi.models.V1Ingress;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.MatchRule;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPlugin;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPluginSpec;
@@ -47,6 +60,12 @@ import com.google.common.collect.ImmutableMap;
 import io.kubernetes.client.openapi.ApiException;
 
 class EnterpriseRouteGuardTest {
+    private static final String PROXY = EnterpriseMatpoolBindings.PROXY;
+    private static final String REPORT = EnterpriseMatpoolBindings.REPORT;
+    private static final String OPT_IN = EnterpriseMatpoolBindings.OPT_IN;
+    private static final String OWNED = EnterpriseMatpoolBindings.OWNED;
+    private static final String SECOND = "ai-route-enterprise-jwt-second.internal";
+
     @Test
     void onlyManagedMatpoolMappingsDefaultToBothProtocols() {
         AiUpstream upstream = new AiUpstream();
@@ -179,8 +198,231 @@ class EnterpriseRouteGuardTest {
         disabled.setConfigDisable(true);
         bind(kube, "ai-proxy.internal", disabled);
         bind(kube, "ai-token-report-1.0.0", disabled);
-        check();
+        assertThrows(ValidationException.class, this::check);
         report.setService(Collections.singletonList("other.dns"));
         assertThrows(ValidationException.class, this::check);
+    }
+
+    @Test
+    void sharedRulesHaveIndependentTemplatesAndPreserveUnownedRules() throws Exception {
+        V1alpha1WasmPlugin proxy = optedIn(PROXY);
+        V1alpha1WasmPlugin report = optedIn(REPORT);
+        MatchRule personal = MatchRule.forIngress("ai-route-personal.internal");
+        MatchRule legacy = MatchRule.forIngress("ai-route-enterprise-jwt-legacy.internal");
+        proxy.getSpec().setMatchRules(Arrays.asList(personal, legacy));
+        stubPluginWrites(proxy, report);
+        EnterpriseMatpoolBindings bindings = EnterpriseMatpoolBindings.read(kube);
+        bindings.write(bindings.prepare(NAME, "matpool.dns"));
+        bindings = EnterpriseMatpoolBindings.read(kube);
+        bindings.write(bindings.prepare(SECOND, "matpool.dns"));
+        for (String name : Arrays.asList(PROXY, REPORT)) {
+            V1alpha1WasmPlugin plugin = kube.readWasmPlugin(name);
+            MatchRule shared = plugin.getSpec().getMatchRules().get(0);
+            assertEquals(Arrays.asList(NAME, SECOND), shared.getIngress());
+            assertEquals(Collections.singletonList("matpool.dns"), shared.getService());
+            assertEquals(plugin.getSpec().getDefaultConfig(), shared.getConfig());
+            assertEquals(NAME + "," + SECOND, plugin.getMetadata().getAnnotations().get(OWNED));
+        }
+        EnterpriseMatpoolBindings.remove(kube, NAME);
+        assertEquals(SECOND, kube.readWasmPlugin(PROXY).getMetadata().getAnnotations().get(OWNED));
+        EnterpriseMatpoolBindings.remove(kube, SECOND);
+        assertEquals(Arrays.asList(personal, legacy), kube.readWasmPlugin(PROXY).getSpec().getMatchRules());
+        assertEquals(Collections.emptyList(), kube.readWasmPlugin(REPORT).getSpec().getMatchRules());
+        assertNull(kube.readWasmPlugin(REPORT).getMetadata().getAnnotations().get(OWNED));
+    }
+
+    @Test
+    void requiresBothOptInsAndBothTemplatesBeforeWriting() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        V1alpha1WasmPlugin proxy = optedIn(PROXY);
+        V1alpha1WasmPlugin report = optedIn(REPORT);
+        report.getMetadata().setAnnotations(null);
+        when(kube.readWasmPlugin(PROXY)).thenReturn(proxy);
+        when(kube.readWasmPlugin(REPORT)).thenReturn(report);
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        report.getMetadata().putAnnotationsItem(OPT_IN, "true");
+        report.getSpec().setDefaultConfig(null);
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
+    }
+
+    @Test
+    void legacyPairIsNotAdoptedOrRemovedEvenWhenOptedIn() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        for (String name : Arrays.asList(PROXY, REPORT)) {
+            V1alpha1WasmPlugin plugin = optedIn(name);
+            MatchRule legacy = MatchRule.forIngress(NAME);
+            legacy.setConfig(plugin.getSpec().getDefaultConfig());
+            plugin.getSpec().setMatchRules(Collections.singletonList(legacy));
+            when(kube.readWasmPlugin(name)).thenReturn(plugin);
+        }
+        EnterpriseRouteGuard.prepare(kube, NAME, services, route);
+        EnterpriseMatpoolBindings.remove(kube, NAME);
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
+    }
+
+    @Test
+    void conflictDoesNotOpenTrafficAndRetryCompletesBothBindings() throws Exception {
+        allow(kube, NAME);
+        RouteService forwarding = mock(RouteService.class);
+        AiRouteServiceImpl sdk = service(forwarding);
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        org.mockito.Mockito.doThrow(new ApiException(409, "sensitive response body")).doAnswer(invocation -> {
+            V1alpha1WasmPlugin plugin = invocation.getArgument(0);
+            when(kube.readWasmPlugin(REPORT)).thenReturn(plugin);
+            return plugin;
+        }).when(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
+            plugin != null && REPORT.equals(plugin.getMetadata().getName())));
+        ResourceConflictException error = assertThrows(ResourceConflictException.class,
+            () -> sdk.ensureEnterprise("glm-5.3-flash", Collections.singletonList(matpool(100)), null));
+        assertNull(error.getCause());
+        verify(forwarding, never()).add(any());
+        sdk.ensureEnterprise("glm-5.3-flash", Collections.singletonList(matpool(100)), null);
+        verify(forwarding).add(any());
+        assertEquals(NAME, kube.readWasmPlugin(PROXY).getMetadata().getAnnotations().get(OWNED));
+        assertEquals(NAME, kube.readWasmPlugin(REPORT).getMetadata().getAnnotations().get(OWNED));
+    }
+
+    @Test
+    void disableReenableAndDeleteRespectForwardingOrder() throws Exception {
+        allow(kube, NAME);
+        RouteService forwarding = mock(RouteService.class);
+        AiRouteServiceImpl sdk = service(forwarding);
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        KubernetesModelConverter converter = new KubernetesModelConverter(kube);
+        when(forwarding.add(any())).thenAnswer(invocation -> {
+            Route live = invocation.getArgument(0);
+            live.setVersion("ingress-v1");
+            V1Ingress ingress = converter.route2Ingress(live);
+            when(kube.readIngress(NAME)).thenReturn(ingress);
+            return live;
+        });
+        AiRoute current = sdk.ensureEnterprise("glm-5.3-flash", Collections.singletonList(matpool(100)), null);
+        String configName = converter.aiRouteName2ConfigMapName(current.getName());
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(current));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            when(kube.readIngress(NAME)).thenReturn(null);
+            return null;
+        }).when(kube).deleteIngress(NAME, "ingress-v1");
+        current.setEnabled(false);
+        AiRoute stopped = sdk.update(current);
+        assertEquals(Boolean.FALSE, stopped.getEnabled());
+        InOrder order = inOrder(kube, forwarding);
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
+            plugin != null && PROXY.equals(plugin.getMetadata().getName())
+                && plugin.getMetadata().getAnnotations().containsKey(OWNED)));
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
+            plugin != null && REPORT.equals(plugin.getMetadata().getName())
+                && plugin.getMetadata().getAnnotations().containsKey(OWNED)));
+        order.verify(forwarding).add(any());
+        order.verify(kube).deleteIngress(NAME, "ingress-v1");
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
+            plugin != null && PROXY.equals(plugin.getMetadata().getName())
+                && !plugin.getMetadata().getAnnotations().containsKey(OWNED)));
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(stopped));
+        stopped.setEnabled(true);
+        AiRoute restarted = sdk.update(stopped);
+        assertEquals(Boolean.TRUE, restarted.getEnabled());
+        assertEquals(NAME, kube.readWasmPlugin(REPORT).getMetadata().getAnnotations().get(OWNED));
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(restarted));
+        org.mockito.Mockito.clearInvocations(kube);
+        sdk.deleteEnterprise("glm-5.3-flash", restarted.getVersion());
+        InOrder deletion = inOrder(kube);
+        deletion.verify(kube).deleteIngress(NAME, "ingress-v1");
+        deletion.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPluginPreservingMetadata(any());
+        deletion.verify(kube).deleteConfigMap(configName, restarted.getVersion());
+        assertNull(kube.readWasmPlugin(REPORT).getMetadata().getAnnotations().get(OWNED));
+    }
+
+    @Test
+    void weightToZeroUpdatesForwardingBeforeRemovingBindings() throws Exception {
+        allow(kube, NAME);
+        RouteService forwarding = mock(RouteService.class);
+        AiRouteServiceImpl sdk = service(forwarding);
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        KubernetesModelConverter converter = new KubernetesModelConverter(kube);
+        when(forwarding.add(any())).thenAnswer(invocation -> {
+            Route live = invocation.getArgument(0);
+            live.setVersion("ingress-v1");
+            V1Ingress ingress = converter.route2Ingress(live);
+            when(kube.readIngress(NAME)).thenReturn(ingress);
+            return live;
+        });
+        AiRoute current = sdk.ensureEnterprise("glm-5.3-flash",
+            Arrays.asList(matpool(100), new AiUpstream("old", 0, null)), null);
+        V1ConfigMap config = converter.aiRoute2ConfigMap(current);
+        when(kube.readConfigMap(config.getMetadata().getName())).thenReturn(config);
+        MatchRule mapper = MatchRule.forIngress(NAME);
+        mapper.setService(Collections.singletonList("matpool.dns"));
+        mapper.setConfig(ImmutableMap.of("modelMapping", matpool(100).getModelMapping()));
+        bind(kube, "model-mapper.internal", mapper);
+        current.setUpstreams(Arrays.asList(matpool(0), new AiUpstream("old", 100, null)));
+        org.mockito.Mockito.clearInvocations(kube, forwarding);
+        sdk.update(current);
+        InOrder order = inOrder(kube, forwarding);
+        order.verify(forwarding).update(org.mockito.ArgumentMatchers.argThat(live ->
+            "ingress-v1".equals(live.getVersion()) && live.getServices().size() == 1
+                && "old.dns".equals(live.getServices().get(0).getName())));
+        order.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPluginPreservingMetadata(any());
+        assertNull(kube.readWasmPlugin(PROXY).getMetadata().getAnnotations().get(OWNED));
+    }
+
+    private AiRouteServiceImpl service(RouteService forwarding) throws ApiException {
+        LlmProviderService providers = mock(LlmProviderService.class);
+        when(providers.buildUpstreamService("matpool")).thenAnswer(invocation ->
+            new UpstreamService("matpool.dns", 443, null, null));
+        when(providers.buildUpstreamService("old")).thenAnswer(invocation ->
+            new UpstreamService("old.dns", 443, null, null));
+        WasmPluginInstanceService plugins = mock(WasmPluginInstanceService.class);
+        when(plugins.createEmptyInstance(any())).thenAnswer(invocation -> new WasmPluginInstance());
+        when(kube.loadFromYaml(any(), org.mockito.ArgumentMatchers.eq(V1alpha3EnvoyFilter.class)))
+            .thenReturn(new V1alpha3EnvoyFilter());
+        when(kube.createConfigMap(any())).thenAnswer(invocation -> versionedConfig(invocation.getArgument(0)));
+        when(kube.replaceConfigMap(any())).thenAnswer(invocation -> versionedConfig(invocation.getArgument(0)));
+        return new AiRouteServiceImpl(new KubernetesModelConverter(kube), kube, forwarding, providers, plugins);
+    }
+
+    private static V1ConfigMap versionedConfig(V1ConfigMap config) {
+        config.getMetadata().setResourceVersion("config-v1");
+        return config;
+    }
+
+    private static AiUpstream matpool(int weight) {
+        return new AiUpstream("matpool", weight, Collections.singletonMap("*", "model"));
+    }
+
+    private static V1alpha1WasmPlugin optedIn(String name) {
+        V1alpha1WasmPlugin plugin = new V1alpha1WasmPlugin();
+        plugin.setMetadata(new V1ObjectMeta().name(name).resourceVersion("1").putAnnotationsItem(OPT_IN, "true"));
+        V1alpha1WasmPluginSpec spec = new V1alpha1WasmPluginSpec();
+        spec.setDefaultConfigDisable(true);
+        spec.setDefaultConfig(PROXY.equals(name) ? ImmutableMap.of("activeProviderId", "matpool")
+            : ImmutableMap.of("matpool", ImmutableMap.of("accountRef", "account", "signingKey", "test-fixture")));
+        plugin.setSpec(spec);
+        return plugin;
+    }
+
+    private void stubPluginWrites(V1alpha1WasmPlugin proxy, V1alpha1WasmPlugin report) throws ApiException {
+        Map<String, V1alpha1WasmPlugin> state = new HashMap<>();
+        state.put(PROXY, proxy);
+        state.put(REPORT, report);
+        io.kubernetes.client.openapi.JSON json = new io.kubernetes.client.openapi.JSON();
+        for (String name : state.keySet()) {
+            when(kube.readWasmPlugin(name)).thenAnswer(invocation ->
+                json.deserialize(json.serialize(state.get(name)), V1alpha1WasmPlugin.class));
+        }
+        when(kube.replaceWasmPluginPreservingMetadata(any())).thenAnswer(invocation -> {
+            V1alpha1WasmPlugin plugin = invocation.getArgument(0);
+            String name = plugin.getMetadata().getName();
+            assertEquals(state.get(name).getMetadata().getResourceVersion(), plugin.getMetadata().getResourceVersion());
+            V1alpha1WasmPlugin saved = json.deserialize(json.serialize(plugin), V1alpha1WasmPlugin.class);
+            saved.getMetadata().setResourceVersion(String.valueOf(Integer.parseInt(plugin.getMetadata().getResourceVersion()) + 1));
+            state.put(name, saved);
+            return saved;
+        });
     }
 }
