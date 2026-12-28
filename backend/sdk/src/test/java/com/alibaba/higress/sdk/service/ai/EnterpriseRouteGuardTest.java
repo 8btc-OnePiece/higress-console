@@ -64,6 +64,7 @@ class EnterpriseRouteGuardTest {
     private static final String REPORT = EnterpriseMatpoolBindings.REPORT;
     private static final String OPT_IN = EnterpriseMatpoolBindings.OPT_IN;
     private static final String OWNED = EnterpriseMatpoolBindings.OWNED;
+    private static final String OWNED_SERVICE = "wujie.ai/enterprise-matpool-service";
     private static final String SECOND = "ai-route-enterprise-jwt-second.internal";
 
     @Test
@@ -201,6 +202,80 @@ class EnterpriseRouteGuardTest {
         assertThrows(ValidationException.class, this::check);
         report.setService(Collections.singletonList("other.dns"));
         assertThrows(ValidationException.class, this::check);
+    }
+
+    @Test
+    void followsTheActualProviderServiceAndRemovesOnlyThatBinding() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        OpenaiLlmProviderHandler handler = new OpenaiLlmProviderHandler();
+        Map<String, Object> config = new HashMap<>();
+        config.put("openaiCustomUrl", "https://example.org/v1");
+        for (String expected : Arrays.asList("llm-matpool.internal.dns", "custom-upstream.dns")) {
+            UpstreamService upstream = handler.buildUpstreamService("matpool", config);
+            assertEquals(expected, upstream.getName());
+            services.set(0, upstream);
+            EnterpriseRouteGuard.prepare(kube, NAME, services, route);
+            EnterpriseRouteGuard.prepare(kube, NAME, services, route);
+            for (String name : Arrays.asList(PROXY, REPORT)) {
+                V1alpha1WasmPlugin plugin = kube.readWasmPlugin(name);
+                assertEquals(1, plugin.getSpec().getMatchRules().size());
+                assertEquals(Collections.singletonList(expected), plugin.getSpec().getMatchRules().get(0).getService());
+                assertEquals(expected, plugin.getMetadata().getAnnotations().get(OWNED_SERVICE));
+            }
+            upstream.setName("different.dns");
+            assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+            EnterpriseMatpoolBindings.remove(kube, NAME);
+            for (String name : Arrays.asList(PROXY, REPORT)) {
+                V1alpha1WasmPlugin plugin = kube.readWasmPlugin(name);
+                assertNull(plugin.getMetadata().getAnnotations().get(OWNED_SERVICE));
+                assertNull(plugin.getMetadata().getAnnotations().get(OWNED));
+                assertEquals(Collections.emptyList(), plugin.getSpec().getMatchRules());
+            }
+            config.put("openaiCustomServiceName", "custom-upstream.dns");
+            config.put("openaiCustomServicePort", 443);
+        }
+        verify(kube, org.mockito.Mockito.times(8)).replaceWasmPluginPreservingMetadata(any());
+    }
+
+    @Test
+    void rejectsInvalidOrAmbiguousDestinationsBeforeWriting() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        for (String value : Arrays.asList(null, "", " ", "*.dns", "a.dns,b.dns", "a.dns:443", "a..dns", "https://a")) {
+            services.get(0).setName(value);
+            assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        }
+        services.get(0).setName("valid.dns");
+        route.setUpstreams(Arrays.asList(matpool(50), matpool(50)));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
+    }
+
+    @Test
+    void rejectsOwnershipDriftAndDuplicateCandidatesBeforeCleanup() throws Exception {
+        V1alpha1WasmPlugin proxy = optedIn(PROXY);
+        V1alpha1WasmPlugin report = optedIn(REPORT);
+        when(kube.readWasmPlugin(PROXY)).thenReturn(proxy);
+        when(kube.readWasmPlugin(REPORT)).thenReturn(report);
+        proxy.getMetadata().putAnnotationsItem(OWNED, NAME);
+        MatchRule rule = MatchRule.forIngress(NAME);
+        rule.setService(Collections.singletonList("manual.dns"));
+        rule.setConfig(proxy.getSpec().getDefaultConfig());
+        proxy.getSpec().setMatchRules(Collections.singletonList(rule));
+        assertThrows(ResourceConflictException.class, () -> EnterpriseMatpoolBindings.remove(kube, NAME));
+        proxy.getMetadata().putAnnotationsItem(OWNED_SERVICE, "expected.dns");
+        assertThrows(ResourceConflictException.class, () -> EnterpriseMatpoolBindings.remove(kube, NAME));
+        rule.setService(Arrays.asList("expected.dns", "manual.dns"));
+        assertThrows(ResourceConflictException.class, () -> EnterpriseMatpoolBindings.remove(kube, NAME));
+        rule.setService(Collections.singletonList("expected.dns"));
+        proxy.getSpec().setMatchRules(Arrays.asList(rule, rule));
+        assertThrows(ResourceConflictException.class, () -> EnterpriseMatpoolBindings.remove(kube, NAME));
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
     }
 
     @Test
