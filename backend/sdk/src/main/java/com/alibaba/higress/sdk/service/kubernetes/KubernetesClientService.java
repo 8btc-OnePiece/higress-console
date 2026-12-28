@@ -646,6 +646,11 @@ public class KubernetesClientService {
             throw new IllegalArgumentException("WasmPlugin doesn't have a valid metadata.");
         }
         renderDefaultMetadata(plugin);
+        return replaceWasmPluginPreservingMetadata(plugin);
+    }
+
+    public V1alpha1WasmPlugin replaceWasmPluginPreservingMetadata(V1alpha1WasmPlugin plugin) throws ApiException {
+        V1ObjectMeta metadata = plugin.getMetadata();
         CustomObjectsApi customObjectsApi = new CustomObjectsApi(client);
         Object response =
             customObjectsApi.replaceNamespacedCustomObject(V1alpha1WasmPlugin.API_GROUP, V1alpha1WasmPlugin.VERSION,

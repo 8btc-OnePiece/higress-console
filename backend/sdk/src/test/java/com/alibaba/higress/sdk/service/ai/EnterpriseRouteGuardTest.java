@@ -245,7 +245,7 @@ class EnterpriseRouteGuardTest {
         report.getMetadata().putAnnotationsItem(OPT_IN, "true");
         report.getSpec().setDefaultConfig(null);
         assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
-        verify(kube, never()).replaceWasmPlugin(any());
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
     }
 
     @Test
@@ -262,7 +262,7 @@ class EnterpriseRouteGuardTest {
         }
         EnterpriseRouteGuard.prepare(kube, NAME, services, route);
         EnterpriseMatpoolBindings.remove(kube, NAME);
-        verify(kube, never()).replaceWasmPlugin(any());
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
     }
 
     @Test
@@ -275,7 +275,7 @@ class EnterpriseRouteGuardTest {
             V1alpha1WasmPlugin plugin = invocation.getArgument(0);
             when(kube.readWasmPlugin(REPORT)).thenReturn(plugin);
             return plugin;
-        }).when(kube).replaceWasmPlugin(org.mockito.ArgumentMatchers.argThat(plugin ->
+        }).when(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
             plugin != null && REPORT.equals(plugin.getMetadata().getName())));
         ResourceConflictException error = assertThrows(ResourceConflictException.class,
             () -> sdk.ensureEnterprise("glm-5.3-flash", Collections.singletonList(matpool(100)), null));
@@ -312,15 +312,15 @@ class EnterpriseRouteGuardTest {
         AiRoute stopped = sdk.update(current);
         assertEquals(Boolean.FALSE, stopped.getEnabled());
         InOrder order = inOrder(kube, forwarding);
-        order.verify(kube).replaceWasmPlugin(org.mockito.ArgumentMatchers.argThat(plugin ->
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
             plugin != null && PROXY.equals(plugin.getMetadata().getName())
                 && plugin.getMetadata().getAnnotations().containsKey(OWNED)));
-        order.verify(kube).replaceWasmPlugin(org.mockito.ArgumentMatchers.argThat(plugin ->
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
             plugin != null && REPORT.equals(plugin.getMetadata().getName())
                 && plugin.getMetadata().getAnnotations().containsKey(OWNED)));
         order.verify(forwarding).add(any());
         order.verify(kube).deleteIngress(NAME, "ingress-v1");
-        order.verify(kube).replaceWasmPlugin(org.mockito.ArgumentMatchers.argThat(plugin ->
+        order.verify(kube).replaceWasmPluginPreservingMetadata(org.mockito.ArgumentMatchers.argThat(plugin ->
             plugin != null && PROXY.equals(plugin.getMetadata().getName())
                 && !plugin.getMetadata().getAnnotations().containsKey(OWNED)));
         when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(stopped));
@@ -333,7 +333,7 @@ class EnterpriseRouteGuardTest {
         sdk.deleteEnterprise("glm-5.3-flash", restarted.getVersion());
         InOrder deletion = inOrder(kube);
         deletion.verify(kube).deleteIngress(NAME, "ingress-v1");
-        deletion.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPlugin(any());
+        deletion.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPluginPreservingMetadata(any());
         deletion.verify(kube).deleteConfigMap(configName, restarted.getVersion());
         assertNull(kube.readWasmPlugin(REPORT).getMetadata().getAnnotations().get(OWNED));
     }
@@ -367,7 +367,7 @@ class EnterpriseRouteGuardTest {
         order.verify(forwarding).update(org.mockito.ArgumentMatchers.argThat(live ->
             "ingress-v1".equals(live.getVersion()) && live.getServices().size() == 1
                 && "old.dns".equals(live.getServices().get(0).getName())));
-        order.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPlugin(any());
+        order.verify(kube, org.mockito.Mockito.times(2)).replaceWasmPluginPreservingMetadata(any());
         assertNull(kube.readWasmPlugin(PROXY).getMetadata().getAnnotations().get(OWNED));
     }
 
@@ -415,7 +415,7 @@ class EnterpriseRouteGuardTest {
             when(kube.readWasmPlugin(name)).thenAnswer(invocation ->
                 json.deserialize(json.serialize(state.get(name)), V1alpha1WasmPlugin.class));
         }
-        when(kube.replaceWasmPlugin(any())).thenAnswer(invocation -> {
+        when(kube.replaceWasmPluginPreservingMetadata(any())).thenAnswer(invocation -> {
             V1alpha1WasmPlugin plugin = invocation.getArgument(0);
             String name = plugin.getMetadata().getName();
             assertEquals(state.get(name).getMetadata().getResourceVersion(), plugin.getMetadata().getResourceVersion());
