@@ -66,12 +66,14 @@ import io.kubernetes.client.openapi.apis.NetworkingV1Api;
 import io.kubernetes.client.openapi.models.V1APIResource;
 import io.kubernetes.client.openapi.models.V1ConfigMap;
 import io.kubernetes.client.openapi.models.V1ConfigMapList;
+import io.kubernetes.client.openapi.models.V1DeleteOptions;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsList;
 import io.kubernetes.client.openapi.models.V1Ingress;
 import io.kubernetes.client.openapi.models.V1IngressList;
 import io.kubernetes.client.openapi.models.V1IngressSpec;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
+import io.kubernetes.client.openapi.models.V1Preconditions;
 import io.kubernetes.client.openapi.models.V1Secret;
 import io.kubernetes.client.openapi.models.V1SecretList;
 import io.kubernetes.client.openapi.models.V1Service;
@@ -403,10 +405,16 @@ public class KubernetesClientService {
     }
 
     public void deleteIngress(String name) throws ApiException {
+        deleteIngress(name, null);
+    }
+
+    public void deleteIngress(String name, String version) throws ApiException {
+        V1DeleteOptions options = version == null ? null
+            : new V1DeleteOptions().preconditions(new V1Preconditions().resourceVersion(version));
         NetworkingV1Api apiInstance = new NetworkingV1Api(client);
         V1Status status;
         try {
-            status = apiInstance.deleteNamespacedIngress(name, controllerNamespace, null, null, null, null, null, null);
+            status = apiInstance.deleteNamespacedIngress(name, controllerNamespace, null, null, null, null, null, options);
         } catch (ApiException ae) {
             if (ae.getCode() == HttpStatus.NOT_FOUND) {
                 // The Ingress to be deleted is already gone or never existed.
@@ -449,10 +457,16 @@ public class KubernetesClientService {
     }
 
     public void deleteConfigMap(String name) throws ApiException {
+        deleteConfigMap(name, null);
+    }
+
+    public void deleteConfigMap(String name, String version) throws ApiException {
+        V1DeleteOptions options = version == null ? null
+            : new V1DeleteOptions().preconditions(new V1Preconditions().resourceVersion(version));
         CoreV1Api coreV1Api = new CoreV1Api(client);
         V1Status status;
         try {
-            status = coreV1Api.deleteNamespacedConfigMap(name, controllerNamespace, null, null, null, null, null, null);
+            status = coreV1Api.deleteNamespacedConfigMap(name, controllerNamespace, null, null, null, null, null, options);
         } catch (ApiException ae) {
             if (ae.getCode() == HttpStatus.NOT_FOUND) {
                 // The ConfigMap to be deleted is already gone or never existed.
