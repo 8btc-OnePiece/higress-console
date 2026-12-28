@@ -135,9 +135,12 @@ final class EnterpriseRouteGuard {
                     || route.getModelPredicates().stream().anyMatch(p -> !text(mapping.get(p.getMatchValue()))))) {
                     throw new ValidationException("Map each enterprise model name to its Matpool model before enabling traffic");
                 }
+                if (service != null) {
+                    throw new ValidationException("Multiple active Matpool destinations");
+                }
                 service = services.get(i).getName();
-                if (!"matpool.dns".equals(service)) {
-                    throw new ValidationException("Unexpected Matpool service");
+                if (!EnterpriseMatpoolBindings.exactService(service)) {
+                    throw new ValidationException("Matpool requires an exact upstream service name");
                 }
             } else {
                 other = true;
@@ -228,6 +231,12 @@ final class EnterpriseMatpoolBindings {
     static final String REPORT = "ope12886-report";
     static final String OPT_IN = "wujie.ai/enterprise-matpool-bindings";
     static final String OWNED = "wujie.ai/enterprise-matpool-ingresses";
+    static final String OWNED_SERVICE = "wujie.ai/enterprise-matpool-service";
+    private static final String LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+
+    static boolean exactService(String service) {
+        return service != null && service.length() <= 253 && service.matches(LABEL + "(?:\\." + LABEL + ")+");
+    }
 
     private final KubernetesClientService kube;
     private final V1alpha1WasmPlugin proxy;
@@ -247,6 +256,10 @@ final class EnterpriseMatpoolBindings {
     MatchRule proxy(String ingress, String service) {
         if (service != null) {
             requireGateForOwned(ingress);
+            if (owns(proxy, ingress) || owns(report, ingress)) {
+                requireOwnedService(proxy, ingress, service);
+                requireOwnedService(report, ingress, service);
+            }
         }
         return EnterpriseRouteGuard.binding(proxy, PROXY, ingress, service);
     }
@@ -271,6 +284,14 @@ final class EnterpriseMatpoolBindings {
         requireTemplate(proxy, PROXY);
         requireTemplate(report, REPORT);
         return plan(ingress, service);
+    }
+
+    private static void requireOwnedService(V1alpha1WasmPlugin plugin, String ingress, String service) {
+        Set<String> members = members(plugin);
+        if (!members.contains(ingress) || !service.equals(annotation(plugin, OWNED_SERVICE))) {
+            throw new ResourceConflictException("Managed Matpool binding no longer matches the upstream");
+        }
+        ownedRule(plugin, members);
     }
 
     private boolean optedIn() {
@@ -338,11 +359,15 @@ final class EnterpriseMatpoolBindings {
         }
         if (members.isEmpty()) {
             annotations.remove(OWNED);
+            annotations.remove(OWNED_SERVICE);
         } else {
             List<String> list = new ArrayList<>(members);
             rules.add(index, new MatchRule(false, owned == null ? spec.getDefaultConfig() : owned.getConfig(),
                 null, list, owned == null ? Collections.singletonList(service) : owned.getService()));
             annotations.put(OWNED, String.join(",", members));
+            if (owned == null) {
+                annotations.put(OWNED_SERVICE, service);
+            }
         }
         metadata.setAnnotations(annotations);
         spec.setMatchRules(rules);
@@ -361,14 +386,18 @@ final class EnterpriseMatpoolBindings {
     }
 
     private static MatchRule ownedRule(V1alpha1WasmPlugin plugin, Set<String> members) {
-        if (members.isEmpty()) {
+        String service = annotation(plugin, OWNED_SERVICE);
+        if (members.isEmpty() && service == null) {
             return null;
+        }
+        if (members.isEmpty() || !exactService(service)) {
+            throw new ResourceConflictException("Invalid managed Matpool service ownership");
         }
         MatchRule owned = null;
         for (MatchRule rule : rules(plugin)) {
             if (CollectionUtils.size(rule.getIngress()) == members.size() && members.containsAll(rule.getIngress())
-                && CollectionUtils.isEmpty(rule.getDomain()) && CollectionUtils.size(rule.getService()) == 1
-                && "matpool.dns".equals(rule.getService().get(0)) && members.equals(new TreeSet<>(rule.getIngress()))) {
+                && CollectionUtils.isEmpty(rule.getDomain()) && Collections.singletonList(service).equals(rule.getService())
+                && members.equals(new TreeSet<>(rule.getIngress()))) {
                 if (owned != null) {
                     throw new ResourceConflictException("Ambiguous managed Matpool rule");
                 }
