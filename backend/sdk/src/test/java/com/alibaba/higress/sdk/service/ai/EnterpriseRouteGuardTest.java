@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import com.alibaba.higress.sdk.exception.ResourceConflictException;
@@ -50,11 +51,13 @@ import com.alibaba.higress.sdk.service.kubernetes.KubernetesModelConverter;
 import com.alibaba.higress.sdk.service.kubernetes.crd.istio.V1alpha3EnvoyFilter;
 import io.kubernetes.client.openapi.models.V1ConfigMap;
 import io.kubernetes.client.openapi.models.V1Ingress;
+import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.MatchRule;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPlugin;
 import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPluginSpec;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableMap;
 
 import io.kubernetes.client.openapi.ApiException;
@@ -202,6 +205,38 @@ class EnterpriseRouteGuardTest {
         assertThrows(ValidationException.class, this::check);
         report.setService(Collections.singletonList("other.dns"));
         assertThrows(ValidationException.class, this::check);
+    }
+
+    @Test
+    void rejectsOverlappingGeneralProxyBeforeWritingEitherBinding() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        MatchRule active = MatchRule.forService("matpool.dns");
+        active.setConfig(ImmutableMap.of("activeProviderId", "matpool"));
+        MatchRule disabled = MatchRule.forIngress(NAME);
+        disabled.setConfigDisable(true);
+        bind(kube, "ai-proxy.internal", active);
+        V1alpha1WasmPluginSpec general = kube.readWasmPlugin("ai-proxy.internal").getSpec();
+        general.setMatchRules(Arrays.asList(disabled, active));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        active.setIngress(Collections.singletonList(NAME));
+        active.setConfig(ImmutableMap.of("activeProviderId", "other"));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        active.setIngress(Collections.singletonList(SECOND));
+        general.setDefaultConfig(ImmutableMap.of("activeProviderId", "matpool"));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
+        general.setDefaultConfig(ImmutableMap.of("providers", Collections.emptyList()));
+        EnterpriseRouteGuard.prepare(kube, NAME, services, route);
+        active.setIngress(null);
+        assertThrows(ValidationException.class, this::check);
+        active.setConfigDisable(true);
+        check();
+        active.setConfigDisable(false);
+        active.setService(Collections.singletonList("other.dns"));
+        check();
     }
 
     @Test
@@ -363,6 +398,60 @@ class EnterpriseRouteGuardTest {
     }
 
     @Test
+    void adoptionPreservesTlsAcrossEditsAndRestartWithoutADefaultDomain() throws Exception {
+        allow(kube, NAME);
+        RouteService forwarding = mock(RouteService.class);
+        AiRouteServiceImpl sdk = service(forwarding);
+        KubernetesModelConverter converter = new KubernetesModelConverter(kube);
+        List<AiUpstream> upstreams = Collections.singletonList(new AiUpstream("old", 100, null));
+        when(forwarding.add(any())).thenAnswer(call -> call.getArgument(0));
+        AiRoute seed = sdk.ensureEnterprise("glm-5.3-flash", upstreams, null);
+        String configName = converter.aiRouteName2ConfigMapName(seed.getName());
+        ArgumentCaptor<Route> created = ArgumentCaptor.forClass(Route.class);
+        verify(forwarding).add(created.capture());
+        V1Ingress existing = converter.route2Ingress(created.getValue());
+        assertNull(existing.getSpec().getTls());
+        existing.getMetadata().setResourceVersion("live-1");
+        List<V1IngressTLS> original = Arrays.asList(new V1IngressTLS().secretName("first"),
+            new V1IngressTLS().secretName("second").addHostsItem("example.test"));
+        existing.getSpec().setTls(original);
+        when(kube.readIngress(NAME)).thenReturn(existing);
+        assertThrows(ResourceConflictException.class, () -> sdk.ensureEnterprise("glm-5.3-flash", upstreams, "stale"));
+        verify(forwarding, never()).update(any());
+        when(forwarding.update(any())).thenAnswer(call -> call.getArgument(0));
+        AiRoute adopted = sdk.ensureEnterprise("glm-5.3-flash", upstreams, "live-1");
+        verify(forwarding).update(created.capture());
+        assertEquals("live-1", created.getValue().getVersion());
+        assertEquals(original, converter.route2Ingress(created.getValue()).getSpec().getTls());
+        assertEquals(original, adopted.getEnterpriseTls());
+        ObjectMapper http = new ObjectMapper();
+        assertNull(http.readValue("{\"enterpriseTls\":[{\"secretName\":\"client\"}]}", AiRoute.class).getEnterpriseTls());
+        assertNull(http.readTree(http.writeValueAsString(adopted)).get("enterpriseTls"));
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(adopted));
+        List<V1IngressTLS> rotated = Collections.singletonList(new V1IngressTLS().secretName("rotated"));
+        existing.getSpec().setTls(rotated);
+        adopted.setEnterpriseTls(original);
+        AiRoute edited = sdk.update(adopted);
+        assertEquals(rotated, edited.getEnterpriseTls());
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(edited));
+        org.mockito.Mockito.doAnswer(call -> {
+            when(kube.readIngress(NAME)).thenReturn(null);
+            return null;
+        }).when(kube).deleteIngress(NAME, "live-1");
+        edited.setEnabled(false);
+        AiRoute stopped = sdk.update(edited);
+        when(kube.readConfigMap(configName)).thenReturn(converter.aiRoute2ConfigMap(stopped));
+        stopped.setEnterpriseTls(original);
+        stopped.setEnabled(true);
+        org.mockito.Mockito.clearInvocations(forwarding);
+        service(forwarding).update(stopped);
+        verify(forwarding).add(created.capture());
+        assertEquals(rotated, converter.route2Ingress(created.getValue()).getSpec().getTls());
+        verify(kube, never()).replaceConfigMap(org.mockito.ArgumentMatchers.argThat(cm ->
+            cm != null && "domain-higress-default-domain".equals(cm.getMetadata().getName())));
+    }
+
+    @Test
     void disableReenableAndDeleteRespectForwardingOrder() throws Exception {
         allow(kube, NAME);
         RouteService forwarding = mock(RouteService.class);
@@ -456,8 +545,8 @@ class EnterpriseRouteGuardTest {
         when(plugins.createEmptyInstance(any())).thenAnswer(invocation -> new WasmPluginInstance());
         when(kube.loadFromYaml(any(), org.mockito.ArgumentMatchers.eq(V1alpha3EnvoyFilter.class)))
             .thenReturn(new V1alpha3EnvoyFilter());
-        when(kube.createConfigMap(any())).thenAnswer(invocation -> versionedConfig(invocation.getArgument(0)));
-        when(kube.replaceConfigMap(any())).thenAnswer(invocation -> versionedConfig(invocation.getArgument(0)));
+        org.mockito.Mockito.doAnswer(invocation -> versionedConfig(invocation.getArgument(0))).when(kube).createConfigMap(any());
+        org.mockito.Mockito.doAnswer(invocation -> versionedConfig(invocation.getArgument(0))).when(kube).replaceConfigMap(any());
         return new AiRouteServiceImpl(new KubernetesModelConverter(kube), kube, forwarding, providers, plugins);
     }
 

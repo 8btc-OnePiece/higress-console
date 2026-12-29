@@ -146,6 +146,9 @@ final class EnterpriseRouteGuard {
                 other = true;
             }
         }
+        if (service != null) {
+            requireExclusiveProxy(kube.readWasmPlugin("ai-proxy.internal"), ingress, service);
+        }
         EnterpriseMatpoolBindings bindings = EnterpriseMatpoolBindings.read(kube);
         List<V1alpha1WasmPlugin> changes = prepare && service != null ? bindings.prepare(ingress, service)
             : Collections.emptyList();
@@ -172,6 +175,28 @@ final class EnterpriseRouteGuard {
             bindings.write(changes);
             check(kube, ingress, services, route);
         }
+    }
+
+    private static void requireExclusiveProxy(V1alpha1WasmPlugin general, String ingress, String service) {
+        V1alpha1WasmPluginSpec spec = general == null ? null : general.getSpec();
+        if (spec == null) {
+            return;
+        }
+        if (!Boolean.TRUE.equals(spec.getDefaultConfigDisable()) && selectsProvider(spec.getDefaultConfig())) {
+            throw new ValidationException("The global AI proxy must not select a provider for Matpool traffic");
+        }
+        // Disabled ingress rules disappear from the data plane and cannot mask a service-wide rule.
+        for (MatchRule rule : CollectionUtils.emptyIfNull(spec.getMatchRules())) {
+            if (enabled(rule) && selectsProvider(rule.getConfig())
+                && (CollectionUtils.isEmpty(rule.getIngress()) || rule.getIngress().contains(ingress))
+                && (CollectionUtils.isEmpty(rule.getService()) || rule.getService().contains(service))) {
+                throw new ValidationException("General AI proxy overlaps the dedicated Matpool proxy for " + ingress);
+            }
+        }
+    }
+
+    private static boolean selectsProvider(Map<String, Object> config) {
+        return config != null && (text(config.get("activeProviderId")) || config.get("provider") instanceof Map);
     }
 
     private static boolean hasEndpoint(Object value) {

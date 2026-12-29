@@ -29,7 +29,9 @@ import com.alibaba.higress.sdk.model.route.RedirectConfig;
 import com.alibaba.higress.sdk.model.route.RewriteConfig;
 import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
+import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -48,6 +50,10 @@ public class Route implements VersionedDto {
 
     @Schema(description = "Route version. Required when updating.")
     private String version;
+
+    // Only the managed ingress supplies these references. Keep them out of the HTTP API.
+    @JsonIgnore
+    private List<V1IngressTLS> enterpriseTls;
 
     @Schema(description = "Domains that the route applies to. If empty, the route applies to all domains.")
     private List<String> domains;

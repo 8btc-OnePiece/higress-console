@@ -174,6 +174,22 @@ public class LlmProviderServiceImplTest {
         Assertions.assertTrue(hasServiceInstance, "Should contain service instance");
     }
 
+    @Test
+    public void savingMatpoolPreservesTheDisabledServiceBinding() {
+        WasmPluginInstance binding = new WasmPluginInstance();
+        binding.setTarget(WasmPluginInstanceScope.SERVICE, "llm-matpool.internal.dns");
+        binding.setConfigurations(MapUtil.of(AiProxyConfig.ACTIVE_PROVIDER_ID, "matpool"));
+        binding.setEnabled(false);
+        when(wasmPluginInstanceService.list(BuiltInPluginName.AI_PROXY, true))
+            .thenReturn(java.util.Arrays.asList(createGlobalInstance(), binding));
+        service.addOrUpdate(buildProvider("matpool", LlmProviderType.OPENAI));
+        ArgumentCaptor<List<WasmPluginInstance>> updates = ArgumentCaptor.forClass(List.class);
+        verify(wasmPluginInstanceService).addOrUpdateAll(updates.capture());
+        Assertions.assertEquals(1, updates.getValue().size());
+        Assertions.assertTrue(updates.getValue().get(0).hasScopedTarget(WasmPluginInstanceScope.GLOBAL));
+        verify(wasmPluginInstanceService, never()).delete(any(Map.class), any(), anyBoolean());
+    }
+
     private PaginatedResult<AiRoute> createEmptyPaginatedResult() {
         PaginatedResult<AiRoute> result = new PaginatedResult<>();
         result.setData(Collections.emptyList());
