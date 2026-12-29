@@ -12,6 +12,7 @@ export interface AiRoute {
   modelPredicates?: RoutePredicate[];
   upstreams: AiUpstream[];
   authConfig?: AuthConfig;
+  readonly enterpriseAuthStatus?: 'BOUND' | 'MISSING' | 'INVALID' | 'UNKNOWN';
   fallbackConfig: AiRouteFallbackConfig;
   customConfigs?: Record<string, string>;
 }

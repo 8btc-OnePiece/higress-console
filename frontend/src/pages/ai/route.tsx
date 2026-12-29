@@ -8,12 +8,13 @@ import { getWasmPlugins } from '@/services';
 import { ArrowRightOutlined, ExclamationCircleOutlined, RedoOutlined, SearchOutlined } from '@ant-design/icons';
 import { PageContainer } from '@ant-design/pro-layout';
 import { useRequest } from 'ahooks';
-import { Button, Col, Drawer, Form, FormProps, Input, message, Modal, Popover, Row, Space, Table, Tag } from 'antd';
+import { Button, Col, Drawer, Form, FormProps, Input, message, Modal, Row, Space, Table, Tag } from 'antd';
 import { history } from 'ice';
 import React, { useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import RouteForm from './components/RouteForm';
+import { RouteAccess } from './components/RouteAccess';
 
 interface FormRef {
   reset: () => void;
@@ -131,36 +132,9 @@ const AiRouteList: React.FC = () => {
     },
     {
       title: t('aiRoute.columns.auth'),
-      dataIndex: ['authConfig', 'allowedConsumers'],
-      key: 'authConfig.allowedConsumers',
+      key: 'accessControl',
       width: 300,
-      render: (value, record) => {
-        const { authConfig } = record;
-        if (!authConfig || !authConfig.enabled) {
-          return t('aiRoute.authNotEnabled');
-        }
-        if (!Array.isArray(value) || !value.length) {
-          return t('aiRoute.authEnabledWithoutConsumer');
-        }
-        const maxDisplay = 3;
-        const displayed = value.slice(0, maxDisplay);
-        const remaining = value.length - maxDisplay;
-        const popoverContent = (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 300, overflow: 'auto' }}>
-            {value.map((c: string) => <div key={c}>{c}</div>)}
-          </div>
-        );
-        return (
-          <Popover content={popoverContent}>
-            <Space direction="vertical" size={4}>
-              {displayed.map((consumer: string) => (
-                <Tag key={consumer} style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{consumer}</Tag>
-              ))}
-              {remaining > 0 && <Tag>+{remaining}</Tag>}
-            </Space>
-          </Popover>
-        );
-      },
+      render: (_, record: AiRoute) => <RouteAccess route={record} />,
     },
     {
       title: t('misc.actions'),

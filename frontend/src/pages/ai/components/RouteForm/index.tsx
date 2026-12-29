@@ -13,6 +13,7 @@ import { uniqueId } from "lodash";
 import React, { forwardRef, useEffect, useImperativeHandle, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { aiModelProviders } from '../../configs';
+import { EnterpriseAuthNotice } from '../RouteAccess';
 import { HistoryButton, ModelMappingEditor, RedoOutlinedBtn } from './Components';
 import { modelMapping2String, string2ModelMapping } from './util';
 import KeyValueGroup from '@/pages/route/components/KeyValueGroup';
@@ -574,6 +575,7 @@ const AiRouteForm: React.FC = forwardRef((props: { value: any }, ref) => {
           : null
       }
 
+      <EnterpriseAuthNotice route={value} keyEnabled={authConfig_enabled} />
       <Form.Item
         name="authConfig_enabled"
         label={t('aiRoute.routeForm.label.authConfig')} // {/* 请求认证设置 */}

@@ -16,7 +16,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -30,12 +32,16 @@ import com.alibaba.higress.sdk.model.WasmPluginInstance;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.ai.AiRouteFallbackConfig;
+import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
 import com.alibaba.higress.sdk.service.RouteService;
 import com.alibaba.higress.sdk.service.WasmPluginInstanceService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesClientService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesModelConverter;
 import com.alibaba.higress.sdk.service.kubernetes.crd.istio.V1alpha3EnvoyFilter;
+import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.MatchRule;
+import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPlugin;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.models.V1ConfigMap;
@@ -92,6 +98,82 @@ class AiRouteStatusTest {
         AiUpstream upstream = new AiUpstream(); upstream.setProvider("provider"); upstream.setWeight(100);
         route.setUpstreams(Collections.singletonList(upstream));
         maps.put("ai-route-model-a", converter.aiRoute2ConfigMap(route));
+    }
+
+    private V1ConfigMap enterprise(String name) {
+        AiRoute route = service.query("model-a");
+        route.setName(name);
+        route.setPathPredicate(new RoutePredicate("PRE", "/v1-ent", false));
+        route.setCustomLabels(Collections.singletonMap("wujie.ai/enterprise-model-route", "true"));
+        V1ConfigMap map = converter.aiRoute2ConfigMap(route);
+        maps.put(map.getMetadata().getName(), map);
+        return map;
+    }
+
+    @Test
+    void listUsesOneSnapshotAndDoesNotAssumePathMeansBound() throws Exception {
+        V1ConfigMap bound = enterprise("enterprise-jwt-a");
+        V1ConfigMap missing = enterprise("enterprise-jwt-b");
+        when(kube.listConfigMap(any())).thenReturn(Arrays.asList(bound, missing, maps.get("ai-route-model-a")));
+        EnterpriseRouteGuardTest.allow(kube, "ai-route-enterprise-jwt-a.internal");
+        List<AiRoute> data = service.list(null).getData();
+        assertEquals(AiRoute.EnterpriseAuthStatus.BOUND, data.get(0).getEnterpriseAuthStatus());
+        assertEquals(AiRoute.EnterpriseAuthStatus.MISSING, data.get(1).getEnterpriseAuthStatus());
+        assertNull(data.get(2).getEnterpriseAuthStatus());
+        verify(kube).readWasmPlugin("ext-auth-1.0.0");
+    }
+
+    @Test
+    void enterpriseAuthIsReadOnlyAndNeverStored() throws Exception {
+        enterprise("enterprise-jwt-a");
+        EnterpriseRouteGuardTest.allow(kube, "ai-route-enterprise-jwt-a.internal");
+        AiRoute route = service.query("enterprise-jwt-a");
+        ObjectMapper mapper = new ObjectMapper();
+        String json = mapper.writeValueAsString(route);
+        assertEquals("BOUND", mapper.readTree(json).path("enterpriseAuthStatus").asText());
+        assertNull(mapper.readValue(json, AiRoute.class).getEnterpriseAuthStatus());
+        assertFalse(converter.aiRoute2ConfigMap(route).getData().toString().contains("enterpriseAuthStatus"));
+    }
+
+    @Test
+    void externalAuthReadFailureDoesNotHideRoutesOrClaimMissingBinding() throws Exception {
+        V1ConfigMap route = enterprise("enterprise-jwt-a");
+        when(kube.listConfigMap(any())).thenReturn(Collections.singletonList(route));
+        when(kube.readWasmPlugin("ext-auth-1.0.0")).thenThrow(new ApiException(403, "denied"));
+        assertEquals(AiRoute.EnterpriseAuthStatus.UNKNOWN, service.list(null).getData().get(0).getEnterpriseAuthStatus());
+        assertEquals(AiRoute.EnterpriseAuthStatus.UNKNOWN, service.query("enterprise-jwt-a").getEnterpriseAuthStatus());
+    }
+
+    @Test
+    void unsafeDisabledAndAmbiguousRulesAreNeverDisplayedAsBound() throws Exception {
+        enterprise("enterprise-jwt-a");
+        EnterpriseRouteGuardTest.allow(kube, "ai-route-enterprise-jwt-a.internal");
+        V1alpha1WasmPlugin auth = kube.readWasmPlugin("ext-auth-1.0.0");
+        MatchRule rule = auth.getSpec().getMatchRules().get(0);
+        rule.setConfigDisable(true);
+        assertEquals(AiRoute.EnterpriseAuthStatus.INVALID, service.query("enterprise-jwt-a").getEnterpriseAuthStatus());
+        rule.setConfigDisable(false);
+        auth.getSpec().setMatchRules(Arrays.asList(rule, rule));
+        assertEquals(AiRoute.EnterpriseAuthStatus.INVALID, service.query("enterprise-jwt-a").getEnterpriseAuthStatus());
+        auth.getSpec().setMatchRules(Collections.singletonList(rule));
+        rule.setConfig(new HashMap<>(rule.getConfig()));
+        rule.getConfig().put("failure_mode_allow", true);
+        assertEquals(AiRoute.EnterpriseAuthStatus.INVALID, service.query("enterprise-jwt-a").getEnterpriseAuthStatus());
+    }
+
+    @Test
+    void manualRouteNeedsTheActualIngressBindingAndPersonalRoutesSkipPluginReads() throws Exception {
+        AiRoute manual = service.query("model-a");
+        assertNull(manual.getEnterpriseAuthStatus());
+        verify(kube, never()).readWasmPlugin(anyString());
+        manual.setPathPredicate(new RoutePredicate("PRE", "/v1-ent/v1", false));
+        maps.put("ai-route-model-a", converter.aiRoute2ConfigMap(manual));
+        assertEquals(AiRoute.EnterpriseAuthStatus.MISSING, service.query("model-a").getEnterpriseAuthStatus());
+        EnterpriseRouteGuardTest.allow(kube, "ai-route-model-a.internal");
+        assertEquals(AiRoute.EnterpriseAuthStatus.BOUND, service.query("model-a").getEnterpriseAuthStatus());
+        V1alpha1WasmPlugin plugin = kube.readWasmPlugin("ext-auth-1.0.0");
+        plugin.getSpec().setMatchRules(Collections.singletonList(null));
+        assertEquals(AiRoute.EnterpriseAuthStatus.INVALID, service.query("model-a").getEnterpriseAuthStatus());
     }
 
     @Test
