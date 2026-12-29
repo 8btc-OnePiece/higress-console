@@ -12,11 +12,18 @@
  */
 package com.alibaba.higress.sdk.service.ai;
 
+import java.util.List;
+
 import com.alibaba.higress.sdk.model.CommonPageQuery;
 import com.alibaba.higress.sdk.model.PaginatedResult;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
+import com.alibaba.higress.sdk.model.ai.AiUpstream;
 
 public interface AiRouteService {
+
+    AiRoute ensureEnterprise(String model, List<AiUpstream> upstreams, String ingressVersion);
+
+    void deleteEnterprise(String model, String version);
 
     AiRoute add(AiRoute route);
 

@@ -13,6 +13,8 @@
 package com.alibaba.higress.console.aop;
 
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -27,6 +29,7 @@ import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -35,6 +38,7 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import com.alibaba.higress.console.context.HttpContext;
+import com.alibaba.higress.console.controller.ai.EnterpriseRoutesController;
 import com.alibaba.higress.console.controller.dto.Response;
 import com.alibaba.higress.console.controller.exception.AuthException;
 import com.alibaba.higress.console.model.User;
@@ -61,6 +65,9 @@ public class ApiStandardizationAspect {
 
     private SessionService sessionService;
 
+    @Value("${WUJIE_ENTERPRISE_ROUTE_TOKEN:}")
+    private String enterpriseRouteToken;
+
     @Resource
     public void setSessionService(SessionService sessionService) {
         this.sessionService = sessionService;
@@ -77,7 +84,15 @@ public class ApiStandardizationAspect {
                 HttpContext.init(requestAttributes.getRequest(), requestAttributes.getResponse());
             }
 
-            if (isLoginRequired(point)) {
+            if (point.getTarget() instanceof EnterpriseRoutesController) {
+                String authorization = requestAttributes == null ? null
+                    : requestAttributes.getRequest().getHeader("Authorization");
+                if (enterpriseRouteToken == null || enterpriseRouteToken.trim().length() < 32 || authorization == null
+                    || !MessageDigest.isEqual(("Bearer " + enterpriseRouteToken).getBytes(StandardCharsets.UTF_8),
+                        authorization.getBytes(StandardCharsets.UTF_8))) {
+                    throw new AuthException("Enterprise route service authentication required.");
+                }
+            } else if (isLoginRequired(point)) {
                 if (requestAttributes == null) {
                     throw new BusinessException("No valid request context is found.");
                 }

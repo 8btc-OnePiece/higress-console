@@ -1422,6 +1422,23 @@ public class KubernetesModelConverterTest {
     }
 
     @Test
+    void removingEnterpriseRoutePreservesSharedAuthAndOtherServiceBindings() {
+        V1alpha1WasmPlugin plugin = new V1alpha1WasmPlugin();
+        V1alpha1WasmPluginSpec spec = new V1alpha1WasmPluginSpec();
+        MatchRule auth = new MatchRule();
+        auth.setIngress(new ArrayList<>(Arrays.asList("shared", "target", "sibling")));
+        MatchRule mapped = new MatchRule();
+        mapped.setIngress(new ArrayList<>(Collections.singletonList("target")));
+        mapped.setService(Collections.singletonList("provider.dns"));
+        MatchRule other = MatchRule.forIngress("other");
+        spec.setMatchRules(new ArrayList<>(Arrays.asList(auth, mapped, other)));
+        plugin.setSpec(spec);
+        Assertions.assertTrue(converter.removeWasmPluginInstanceFromCr(plugin, WasmPluginInstanceScope.ROUTE, "target"));
+        Assertions.assertEquals(Arrays.asList("shared", "sibling"), auth.getIngress());
+        Assertions.assertEquals(Arrays.asList(auth, other), spec.getMatchRules());
+    }
+
+    @Test
     void removeWasmPluginInstanceFromCrTestRouteScopeValidTargetShouldRemoveIngress() {
         V1alpha1WasmPlugin cr = new V1alpha1WasmPlugin();
         V1alpha1WasmPluginSpec spec = new V1alpha1WasmPluginSpec();
