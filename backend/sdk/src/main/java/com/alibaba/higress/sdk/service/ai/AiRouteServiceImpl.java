@@ -259,6 +259,7 @@ public class AiRouteServiceImpl implements AiRouteService {
                 throw new ResourceConflictException();
             }
             Route previous = existing == null ? null : checkedIngress(existing, route);
+            route.setEnterpriseTls(existing == null ? null : existing.getSpec().getTls());
             route.setProxyNextUpstream(previous == null || previous.getProxyNextUpstream() == null
                 ? new ProxyNextUpstreamConfig(false, null, null, null) : previous.getProxyNextUpstream());
             fillDefaultValues(route);
@@ -359,6 +360,7 @@ public class AiRouteServiceImpl implements AiRouteService {
         }
         EnterpriseRouteGuard.check(kubernetesClientService, ingressName, services, route);
         Route forwarding = buildRoute(ingressName, route);
+        forwarding.setEnterpriseTls(route.getEnterpriseTls());
         forwarding.setServices(services.stream().filter(service -> service.getWeight() > 0)
             .collect(Collectors.toList()));
         Route published;
@@ -559,6 +561,8 @@ public class AiRouteServiceImpl implements AiRouteService {
         String ingressName = buildRouteResourceName(route.getName());
         V1Ingress ingress = readEnterpriseIngress(route.getName());
         Route live = ingress == null ? null : checkedIngress(ingress, current);
+        // The live resource wins after certificate rotation. A stopped route has only its stored definition.
+        route.setEnterpriseTls(ingress == null ? current.getEnterpriseTls() : ingress.getSpec().getTls());
         if (Boolean.FALSE.equals(route.getEnabled())) {
             stopEnterprise(ingressName, live);
             EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);

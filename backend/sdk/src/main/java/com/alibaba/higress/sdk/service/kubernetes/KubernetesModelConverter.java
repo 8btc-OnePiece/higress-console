@@ -1592,7 +1592,9 @@ public class KubernetesModelConverter {
             }
         });
 
-        if (CollectionUtils.isNotEmpty(tlses)) {
+        if (CollectionUtils.isNotEmpty(route.getEnterpriseTls())) {
+            spec.setTls(route.getEnterpriseTls());
+        } else if (CollectionUtils.isNotEmpty(tlses)) {
             spec.setTls(tlses);
         }
     }
