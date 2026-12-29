@@ -17,7 +17,7 @@ export const deleteAiRoute = (name: string): Promise<any> => {
   return request.delete<any, any>(`/v1/ai/routes/${name}`);
 };
 
-export const updateAiRoute = (payload: AiRoute): Promise<any> => {
+export const updateAiRoute = ({ enterpriseAuthStatus: _status, ...payload }: AiRoute): Promise<any> => {
   return request.put<any, any>(`/v1/ai/routes/${payload.name}`, payload);
 };
 

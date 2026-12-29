@@ -28,6 +28,8 @@ import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
 import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.RoutePredicateTypeEnum;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -68,6 +70,12 @@ public class AiRoute {
     private List<AiModelPredicate> modelPredicates;
     @Schema(description = "Route auth configuration")
     private RouteAuthConfig authConfig;
+    // Jackson exposes the live binding on reads. Gson must never persist it in the route ConfigMap.
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(description = "Enterprise ext-auth binding on this route, independent of forwarding status.",
+        accessMode = Schema.AccessMode.READ_ONLY)
+    private transient EnterpriseAuthStatus enterpriseAuthStatus;
     @Schema(description = "Route fallback configuration")
     private AiRouteFallbackConfig fallbackConfig;
     @Schema(description = "CORS configuration")
@@ -80,6 +88,17 @@ public class AiRoute {
     private Map<String, String> customConfigs;
     @Schema(description = "Custom labels")
     private Map<String, String> customLabels;
+
+    public enum EnterpriseAuthStatus {
+        /** A single enabled rule covers the enterprise path and fails closed. */
+        BOUND,
+        /** No matching rule was found for this ingress. */
+        MISSING,
+        /** The route or its rules do not meet the enterprise policy. */
+        INVALID,
+        /** The plugin configuration could not be read. */
+        UNKNOWN
+    }
 
     public void validate() {
         if (StringUtils.isBlank(name)) {

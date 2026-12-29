@@ -31,6 +31,7 @@ import com.alibaba.higress.sdk.exception.ResourceConflictException;
 import com.alibaba.higress.sdk.exception.ValidationException;
 import com.alibaba.higress.sdk.http.HttpStatus;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
+import com.alibaba.higress.sdk.model.ai.AiRoute.EnterpriseAuthStatus;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
 import com.alibaba.higress.sdk.model.route.UpstreamService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesClientService;
@@ -43,7 +44,30 @@ import io.kubernetes.client.openapi.models.V1ObjectMeta;
 
 /** Validate the effective enterprise bindings before publishing any forwarding resource. */
 final class EnterpriseRouteGuard {
+    static final String EXT_AUTH = "ext-auth-1.0.0";
+
     private EnterpriseRouteGuard() {}
+
+    static EnterpriseAuthStatus authStatus(V1alpha1WasmPlugin plugin, String ingress) {
+        if (plugin != null && (plugin.getSpec() == null
+            || CollectionUtils.emptyIfNull(plugin.getSpec().getMatchRules()).stream().anyMatch(Objects::isNull))) {
+            return EnterpriseAuthStatus.INVALID;
+        }
+        MatchRule auth;
+        try {
+            auth = binding(plugin, EXT_AUTH, ingress, null);
+        } catch (ValidationException ambiguous) {
+            return EnterpriseAuthStatus.INVALID;
+        }
+        if (auth == null) {
+            return EnterpriseAuthStatus.MISSING;
+        }
+        return guardsEnterpriseRoute(auth) ? EnterpriseAuthStatus.BOUND : EnterpriseAuthStatus.INVALID;
+    }
+
+    private static boolean guardsEnterpriseRoute(MatchRule auth) {
+        return enabled(auth) && guardsEnterprisePath(auth.getConfig());
+    }
 
     static void check(KubernetesClientService kube, String ingress, List<UpstreamService> services, AiRoute route) {
         check(kube, ingress, services, route, false);
@@ -56,8 +80,8 @@ final class EnterpriseRouteGuard {
     private static void check(KubernetesClientService kube, String ingress, List<UpstreamService> services,
         AiRoute route, boolean prepare) {
         try {
-            MatchRule auth = binding(kube, "ext-auth-1.0.0", ingress, null);
-            if (!enabled(auth) || !guardsEnterprisePath(auth.getConfig())) {
+            MatchRule auth = binding(kube, EXT_AUTH, ingress, null);
+            if (!guardsEnterpriseRoute(auth)) {
                 throw new ValidationException("Missing fail-closed enterprise authentication for " + ingress);
             }
             checkBilling(kube, ingress, services, route, prepare);

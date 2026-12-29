@@ -56,6 +56,7 @@ import com.alibaba.higress.sdk.model.WasmPluginInstance;
 import com.alibaba.higress.sdk.model.WasmPluginInstanceScope;
 import com.alibaba.higress.sdk.model.ai.AiModelPredicate;
 import com.alibaba.higress.sdk.model.ai.AiRoute;
+import com.alibaba.higress.sdk.model.ai.AiRoute.EnterpriseAuthStatus;
 import com.alibaba.higress.sdk.model.ai.AiRouteFallbackConfig;
 import com.alibaba.higress.sdk.model.ai.AiRouteFallbackStrategy;
 import com.alibaba.higress.sdk.model.ai.AiUpstream;
@@ -70,6 +71,7 @@ import com.alibaba.higress.sdk.service.WasmPluginInstanceService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesClientService;
 import com.alibaba.higress.sdk.service.kubernetes.KubernetesModelConverter;
 import com.alibaba.higress.sdk.service.kubernetes.crd.istio.V1alpha3EnvoyFilter;
+import com.alibaba.higress.sdk.service.kubernetes.crd.wasm.V1alpha1WasmPlugin;
 import com.alibaba.higress.sdk.util.EnvUtil;
 import com.alibaba.higress.sdk.util.MapUtil;
 import com.alibaba.higress.sdk.util.StringUtil;
@@ -249,7 +251,7 @@ public class AiRouteServiceImpl implements AiRouteService {
     private AiRoute createEnterprise(String model, AiRoute route, String ingressVersion) {
         String name = route.getName();
         return withEnterpriseLock(name, () -> {
-            if (query(name) != null) {
+            if (readRoute(name) != null) {
                 throw new ResourceConflictException();
             }
             setEnterpriseFields(route, model);
@@ -296,7 +298,7 @@ public class AiRouteServiceImpl implements AiRouteService {
     public void deleteEnterprise(String model, String version) {
         String name = enterpriseName(model);
         withEnterpriseLock(name, () -> {
-            AiRoute current = query(name);
+            AiRoute current = readRoute(name);
             if (current == null || StringUtils.isBlank(version) || !version.equals(current.getVersion())
                 || !model.equals(enterpriseModel(current))) {
                 throw new ResourceConflictException();
@@ -436,7 +438,7 @@ public class AiRouteServiceImpl implements AiRouteService {
             return createEnterprise(enterpriseModel(route), route, null);
         }
         return withRouteLock(route.getName(), () -> {
-            if (query(route.getName()) != null || enterpriseCandidate(route.getName())
+            if (readRoute(route.getName()) != null || enterpriseCandidate(route.getName())
                 && isManagedIngress(readEnterpriseIngress(route.getName()))) {
                 throw new ResourceConflictException();
             }
@@ -471,11 +473,48 @@ public class AiRouteServiceImpl implements AiRouteService {
         } catch (ApiException e) {
             throw new BusinessException("Error occurs when listing ConfigMap.", e);
         }
-        return PaginatedResult.createFromFullList(configMaps, query, this::configMap2AiRoute);
+        PaginatedResult<AiRoute> page = PaginatedResult.createFromFullList(configMaps, query, this::configMap2AiRoute);
+        fillEnterpriseAuth(page.getData());
+        return page;
     }
 
     @Override
     public AiRoute query(String routeName) {
+        AiRoute route = readRoute(routeName);
+        if (route != null) {
+            fillEnterpriseAuth(Collections.singletonList(route));
+        }
+        return route;
+    }
+
+    private void fillEnterpriseAuth(List<AiRoute> routes) {
+        List<AiRoute> enterprise = routes.stream().filter(route -> managed(route) || isEnterprisePath(route))
+            .collect(Collectors.toList());
+        if (enterprise.isEmpty()) {
+            return;
+        }
+        V1alpha1WasmPlugin plugin;
+        try {
+            plugin = kubernetesClientService.readWasmPlugin(EnterpriseRouteGuard.EXT_AUTH);
+        } catch (ApiException | RuntimeException e) {
+            log.warn("Unable to read enterprise ext-auth bindings ({})", e.getClass().getSimpleName());
+            enterprise.forEach(route -> route.setEnterpriseAuthStatus(EnterpriseAuthStatus.UNKNOWN));
+            return;
+        }
+        for (AiRoute route : enterprise) {
+            route.setEnterpriseAuthStatus(isEnterprisePath(route)
+                ? EnterpriseRouteGuard.authStatus(plugin, buildRouteResourceName(route.getName()))
+                : EnterpriseAuthStatus.INVALID);
+        }
+    }
+
+    private static boolean isEnterprisePath(AiRoute route) {
+        RoutePredicate path = route.getPathPredicate();
+        return path != null && "PRE".equals(path.getMatchType()) && ("/v1-ent".equals(path.getMatchValue())
+            || StringUtils.startsWith(path.getMatchValue(), "/v1-ent/"));
+    }
+
+    private AiRoute readRoute(String routeName) {
         V1ConfigMap configMap;
         String configMapName = kubernetesModelConverter.aiRouteName2ConfigMapName(routeName);
         try {
@@ -490,7 +529,7 @@ public class AiRouteServiceImpl implements AiRouteService {
     public void delete(String routeName) {
         withRouteLock(routeName, () -> {
             if (enterpriseCandidate(routeName)) {
-                AiRoute current = query(routeName);
+                AiRoute current = readRoute(routeName);
                 if (managed(current)) {
                     deleteEnterpriseLocked(current);
                     return null;
@@ -536,14 +575,14 @@ public class AiRouteServiceImpl implements AiRouteService {
     public AiRoute setEnabled(String routeName, String version, boolean enabled) {
         return withRouteLock(routeName, () -> {
             AiRoute current = requireVersion(routeName, version);
-            AiRoute route = query(routeName);
+            AiRoute route = readRoute(routeName);
             route.setEnabled(enabled);
             return updateLocked(route, current);
         });
     }
 
     private AiRoute requireVersion(String name, String version) {
-        AiRoute current = query(name);
+        AiRoute current = readRoute(name);
         if (current == null || StringUtils.isBlank(version) || !version.equals(current.getVersion())) {
             throw new ResourceConflictException("AI route changed or no longer exists. Refresh and retry.");
         }
