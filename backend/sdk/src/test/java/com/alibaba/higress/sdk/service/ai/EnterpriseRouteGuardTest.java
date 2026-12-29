@@ -205,6 +205,38 @@ class EnterpriseRouteGuardTest {
     }
 
     @Test
+    void rejectsOverlappingGeneralProxyBeforeWritingEitherBinding() throws Exception {
+        allow(kube, NAME);
+        route.setUpstreams(Collections.singletonList(matpool(100)));
+        route.setProxyNextUpstream(new ProxyNextUpstreamConfig(false, null, null, null));
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        MatchRule active = MatchRule.forService("matpool.dns");
+        active.setConfig(ImmutableMap.of("activeProviderId", "matpool"));
+        MatchRule disabled = MatchRule.forIngress(NAME);
+        disabled.setConfigDisable(true);
+        bind(kube, "ai-proxy.internal", active);
+        V1alpha1WasmPluginSpec general = kube.readWasmPlugin("ai-proxy.internal").getSpec();
+        general.setMatchRules(Arrays.asList(disabled, active));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        active.setIngress(Collections.singletonList(NAME));
+        active.setConfig(ImmutableMap.of("activeProviderId", "other"));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        active.setIngress(Collections.singletonList(SECOND));
+        general.setDefaultConfig(ImmutableMap.of("activeProviderId", "matpool"));
+        assertThrows(ValidationException.class, () -> EnterpriseRouteGuard.prepare(kube, NAME, services, route));
+        verify(kube, never()).replaceWasmPluginPreservingMetadata(any());
+        general.setDefaultConfig(ImmutableMap.of("providers", Collections.emptyList()));
+        EnterpriseRouteGuard.prepare(kube, NAME, services, route);
+        active.setIngress(null);
+        assertThrows(ValidationException.class, this::check);
+        active.setConfigDisable(true);
+        check();
+        active.setConfigDisable(false);
+        active.setService(Collections.singletonList("other.dns"));
+        check();
+    }
+
+    @Test
     void followsTheActualProviderServiceAndRemovesOnlyThatBinding() throws Exception {
         allow(kube, NAME);
         route.setUpstreams(Collections.singletonList(matpool(100)));
