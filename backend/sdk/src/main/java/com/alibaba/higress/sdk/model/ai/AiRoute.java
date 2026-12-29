@@ -27,7 +27,9 @@ import com.alibaba.higress.sdk.model.route.KeyedRoutePredicate;
 import com.alibaba.higress.sdk.model.route.ProxyNextUpstreamConfig;
 import com.alibaba.higress.sdk.model.route.RoutePredicate;
 import com.alibaba.higress.sdk.model.route.RoutePredicateTypeEnum;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
+import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -35,7 +37,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 @Data
-@Builder
+@Builder(toBuilder = true)
 @NoArgsConstructor
 @AllArgsConstructor
 @Schema(description = "AI Route")
@@ -45,6 +47,11 @@ public class AiRoute {
     private String name;
     @Schema(description = "Route version. Required when updating.")
     private String version;
+
+    // Only the managed ingress supplies these references. Keep them out of the HTTP API.
+    @JsonIgnore
+    private List<V1IngressTLS> enterpriseTls;
+
     @Schema(description = "Whether forwarding is enabled. Defaults to true for legacy routes. Disabling retains configuration and plugins.")
     private Boolean enabled;
     @Schema(description = "Domains that the route applies to. If empty, the route applies to all domains.")

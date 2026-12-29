@@ -21,6 +21,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.apache.commons.collections4.CollectionUtils;
@@ -295,6 +296,11 @@ class WasmPluginInstanceServiceImpl implements WasmPluginInstanceService {
 
     @Override
     public void deleteAll(Map<WasmPluginInstanceScope, String> targets) {
+        deleteAll(targets, Collections.emptySet());
+    }
+
+    @Override
+    public void deleteAll(Map<WasmPluginInstanceScope, String> targets, Set<String> excludedResources) {
         if (MapUtils.isEmpty(targets)) {
             return;
         }
@@ -303,6 +309,10 @@ class WasmPluginInstanceServiceImpl implements WasmPluginInstanceService {
             existedCrs = kubernetesClientService.listWasmPlugin();
         } catch (ApiException e) {
             throw new BusinessException("Error occurs when getting WasmPlugin.", e);
+        }
+        if (CollectionUtils.isNotEmpty(existedCrs) && !excludedResources.isEmpty()) {
+            existedCrs = existedCrs.stream().filter(cr -> !excludedResources.contains(cr.getMetadata().getName()))
+                .collect(Collectors.toList());
         }
         deletePluginInstances(existedCrs, targets);
     }
