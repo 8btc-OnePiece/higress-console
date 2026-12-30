@@ -46,6 +46,10 @@ import io.kubernetes.client.openapi.models.V1ObjectMeta;
 final class EnterpriseRouteGuard {
     static final String EXT_AUTH = "ext-auth-1.0.0";
 
+    private static final String MAPPER = "model-mapper.internal";
+    private static final String PATHS = "enableOnPathSuffix";
+    private static final List<String> LEGACY_PATHS = Arrays.asList("/chat/completions", "/responses");
+
     private EnterpriseRouteGuard() {}
 
     static EnterpriseAuthStatus authStatus(V1alpha1WasmPlugin plugin, String ingress) {
@@ -90,12 +94,24 @@ final class EnterpriseRouteGuard {
         }
     }
 
-    // The mapper has its own resource version. Adoption must never overwrite a concurrent mapping edit.
+    static void configureMatpoolPaths(Map<String, Object> config) {
+        if (config.get(PATHS) == null || LEGACY_PATHS.equals(config.get(PATHS))) {
+            config.put(PATHS, Arrays.asList("/chat/completions", "/responses", "/messages"));
+        }
+    }
+
     static void verifyMappings(KubernetesClientService kube, String ingress, List<UpstreamService> services, AiRoute route) {
+        verifyMappings(kube, ingress, services, route, false);
+    }
+
+    // Only a live edit can propose a write, using the same mapper version that passed validation.
+    static V1alpha1WasmPlugin verifyMappings(KubernetesClientService kube, String ingress,
+        List<UpstreamService> services, AiRoute route, boolean upgradePaths) {
         try {
-            V1alpha1WasmPlugin plugin = kube.readWasmPlugin("model-mapper.internal");
+            V1alpha1WasmPlugin plugin = kube.readWasmPlugin(MAPPER);
             List<MatchRule> rules = plugin == null || plugin.getSpec() == null ? null : plugin.getSpec().getMatchRules();
             Set<String> seen = new HashSet<>();
+            MatchRule matpool = null;
             for (MatchRule rule : CollectionUtils.emptyIfNull(rules)) {
                 if (rule.getIngress() == null || !rule.getIngress().contains(ingress)) {
                     continue;
@@ -113,12 +129,28 @@ final class EnterpriseRouteGuard {
                     route.getUpstreams().get(index).getModelMapping())) {
                     throw new ResourceConflictException();
                 }
+                AiUpstream upstream = route.getUpstreams().get(index);
+                if (upgradePaths && "matpool".equals(upstream.getProvider()) && upstream.getWeight() > 0
+                    && LEGACY_PATHS.equals(rule.getConfig().get(PATHS))) {
+                    matpool = rule;
+                }
             }
             for (int i = 0; i < services.size(); i++) {
                 if (route.getUpstreams().get(i).getModelMapping() != null && !seen.contains(services.get(i).getName())) {
                     throw new ResourceConflictException();
                 }
             }
+            if (matpool == null) {
+                return null;
+            }
+            if (plugin.getMetadata() == null || !MAPPER.equals(plugin.getMetadata().getName())
+                || StringUtils.isBlank(plugin.getMetadata().getResourceVersion())) {
+                throw new ResourceConflictException();
+            }
+            Map<String, Object> updated = new HashMap<>(matpool.getConfig());
+            configureMatpoolPaths(updated);
+            matpool.setConfig(updated);
+            return plugin;
         } catch (ApiException e) {
             throw new BusinessException("Cannot verify the original model mappings", e);
         }

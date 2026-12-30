@@ -273,7 +273,7 @@ public class AiRouteServiceImpl implements AiRouteService {
             boolean enabled = !Boolean.FALSE.equals(route.getEnabled());
             Route published = null;
             if (enabled) {
-                published = publishEnterprise(route, services, previous, previous == null);
+                published = publishEnterprise(route, services, previous, null);
             } else {
                 stopEnterprise(ingressName, previous);
                 EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
@@ -352,15 +352,23 @@ public class AiRouteServiceImpl implements AiRouteService {
             MATPOOL_PLUGINS);
     }
 
-    private Route publishEnterprise(AiRoute route, List<UpstreamService> services, Route previous, boolean writeMapping) {
+    private Route publishEnterprise(AiRoute route, List<UpstreamService> services, Route previous,
+        V1alpha1WasmPlugin mappingUpdate) {
         String ingressName = buildRouteResourceName(route.getName());
         EnterpriseRouteGuard.prepare(kubernetesClientService, ingressName, services, route);
-        if (writeMapping) {
+        if (previous == null) {
             writeModelRouterResources(route.getModelPredicates());
             writeModelMappingResources(ingressName, route.getUpstreams(), true);
             writeAiStatisticsResources(ingressName);
         }
         EnterpriseRouteGuard.check(kubernetesClientService, ingressName, services, route);
+        if (mappingUpdate != null) {
+            try {
+                kubernetesClientService.replaceWasmPluginPreservingMetadata(mappingUpdate);
+            } catch (ApiException e) {
+                throw EnterpriseMatpoolBindings.apiFailure(e);
+            }
+        }
         Route forwarding = buildRoute(ingressName, route);
         forwarding.setEnterpriseTls(route.getEnterpriseTls());
         forwarding.setServices(services.stream().filter(service -> service.getWeight() > 0)
@@ -615,10 +623,9 @@ public class AiRouteServiceImpl implements AiRouteService {
             EnterpriseMatpoolBindings.remove(kubernetesClientService, ingressName);
         } else {
             List<UpstreamService> services = servicesFor(route);
-            if (live != null) {
-                EnterpriseRouteGuard.verifyMappings(kubernetesClientService, ingressName, services, route);
-            }
-            publishEnterprise(route, services, live, live == null);
+            V1alpha1WasmPlugin mappingUpdate = live == null ? null
+                : EnterpriseRouteGuard.verifyMappings(kubernetesClientService, ingressName, services, route, true);
+            publishEnterprise(route, services, live, mappingUpdate);
         }
         return replaceRouteConfig(route);
     }
@@ -910,11 +917,7 @@ public class AiRouteServiceImpl implements AiRouteService {
     static void configureModelMapping(Map<String, Object> configurations, AiUpstream upstream, boolean enterprise) {
         configurations.put(ModelMapperConfig.MODEL_MAPPING, new HashMap<>(upstream.getModelMapping()));
         if (enterprise && "matpool".equals(upstream.getProvider())) {
-            Object suffixes = configurations.get("enableOnPathSuffix");
-            // Upgrade only the exact default written by earlier console versions.
-            if (suffixes == null || Arrays.asList("/chat/completions", "/responses").equals(suffixes)) {
-                configurations.put("enableOnPathSuffix", Arrays.asList("/chat/completions", "/responses", "/messages"));
-            }
+            EnterpriseRouteGuard.configureMatpoolPaths(configurations);
         }
     }
 

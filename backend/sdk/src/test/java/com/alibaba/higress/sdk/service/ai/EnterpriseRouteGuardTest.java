@@ -179,9 +179,14 @@ class EnterpriseRouteGuardTest {
             new AiUpstream("old", 0, null)));
         MatchRule mapper = MatchRule.forIngress(NAME);
         mapper.setService(Collections.singletonList("matpool.dns"));
-        mapper.setConfig(ImmutableMap.of("modelMapping", ImmutableMap.of("*", "GLM-5.3-Flash")));
+        List<String> previous = Arrays.asList("/chat/completions", "/responses");
+        mapper.setConfig(ImmutableMap.of("modelMapping", ImmutableMap.of("*", "GLM-5.3-Flash"),
+            "enableOnPathSuffix", previous));
         bind(kube, "model-mapper.internal", mapper);
         EnterpriseRouteGuard.verifyMappings(kube, NAME, services, route);
+        assertEquals(previous, mapper.getConfig().get("enableOnPathSuffix"));
+        assertThrows(ResourceConflictException.class,
+            () -> EnterpriseRouteGuard.verifyMappings(kube, NAME, services, route, true));
         mapper.setConfig(ImmutableMap.of("modelMapping", ImmutableMap.of("*", "different")));
         assertThrows(ResourceConflictException.class,
             () -> EnterpriseRouteGuard.verifyMappings(kube, NAME, services, route));
@@ -523,6 +528,69 @@ class EnterpriseRouteGuardTest {
     }
 
     @Test
+    void savingLiveEnterpriseRouteUpgradesOnlyItsLegacyMatpoolSuffixes() throws Exception {
+        String model = "gpt-6.3-astra";
+        String ingress = "ai-route-enterprise-jwt-" + model + ".internal";
+        allow(kube, ingress);
+        RouteService forwarding = mock(RouteService.class);
+        AiRouteServiceImpl sdk = service(forwarding);
+        stubPluginWrites(optedIn(PROXY), optedIn(REPORT));
+        KubernetesModelConverter converter = new KubernetesModelConverter(kube);
+        when(forwarding.add(any())).thenAnswer(invocation -> {
+            Route live = invocation.getArgument(0);
+            live.setVersion("ingress-v1");
+            V1Ingress existing = converter.route2Ingress(live);
+            when(kube.readIngress(ingress)).thenReturn(existing);
+            return live;
+        });
+        AiUpstream upstream = new AiUpstream("matpool", 100, Collections.singletonMap("*", "GPT-6.3-Astra"));
+        AiRoute current = sdk.ensureEnterprise(model, Collections.singletonList(upstream), null);
+        V1ConfigMap config = converter.aiRoute2ConfigMap(current);
+        when(kube.readConfigMap(config.getMetadata().getName())).thenReturn(config);
+        List<String> previous = Arrays.asList("/chat/completions", "/responses");
+        MatchRule mapper = MatchRule.forIngress(ingress);
+        mapper.setService(Collections.singletonList("matpool.dns"));
+        mapper.setConfig(ImmutableMap.of("modelMapping", upstream.getModelMapping(), "enableOnPathSuffix", previous,
+            "modelKey", "model"));
+        MatchRule personal = MatchRule.forIngress("ai-route-gpt-6.3-astra.internal");
+        personal.setService(mapper.getService());
+        personal.setConfig(mapper.getConfig());
+        V1alpha1WasmPlugin plugin = new V1alpha1WasmPlugin();
+        plugin.setMetadata(new V1ObjectMeta().name("model-mapper.internal").resourceVersion("27"));
+        plugin.setSpec(new V1alpha1WasmPluginSpec());
+        plugin.getSpec().setMatchRules(Arrays.asList(personal, mapper));
+        when(kube.readWasmPlugin("model-mapper.internal")).thenReturn(plugin);
+        org.mockito.Mockito.doReturn(plugin).when(kube).replaceWasmPluginPreservingMetadata(plugin);
+        org.mockito.Mockito.clearInvocations(kube, forwarding);
+        sdk.update(current);
+        ArgumentCaptor<V1alpha1WasmPlugin> saved = ArgumentCaptor.forClass(V1alpha1WasmPlugin.class);
+        verify(kube).replaceWasmPluginPreservingMetadata(saved.capture());
+        assertEquals("27", saved.getValue().getMetadata().getResourceVersion());
+        List<MatchRule> rules = saved.getValue().getSpec().getMatchRules();
+        assertEquals(previous, rules.get(0).getConfig().get("enableOnPathSuffix"));
+        assertEquals(Arrays.asList("/chat/completions", "/responses", "/messages"),
+            rules.get(1).getConfig().get("enableOnPathSuffix"));
+        assertEquals("model", rules.get(1).getConfig().get("modelKey"));
+        assertEquals(upstream.getModelMapping(), rules.get(1).getConfig().get("modelMapping"));
+        when(kube.readWasmPlugin("model-mapper.internal")).thenReturn(saved.getValue());
+        sdk.update(current);
+        verify(kube).replaceWasmPluginPreservingMetadata(any());
+        verify(kube, never()).deleteIngress(any(), any());
+
+        mapper.setConfig(ImmutableMap.of("modelMapping", upstream.getModelMapping(), "enableOnPathSuffix",
+            Collections.singletonList("/chat/completions")));
+        sdk.update(current);
+        verify(kube).replaceWasmPluginPreservingMetadata(any());
+
+        mapper.setConfig(personal.getConfig());
+        org.mockito.Mockito.clearInvocations(forwarding);
+        org.mockito.Mockito.doThrow(new ApiException(409, "concurrent edit"))
+            .when(kube).replaceWasmPluginPreservingMetadata(any());
+        assertThrows(ResourceConflictException.class, () -> sdk.update(current));
+        verify(forwarding, never()).update(any());
+    }
+
+    @Test
     void weightToZeroUpdatesForwardingBeforeRemovingBindings() throws Exception {
         allow(kube, NAME);
         RouteService forwarding = mock(RouteService.class);
@@ -542,7 +610,8 @@ class EnterpriseRouteGuardTest {
         when(kube.readConfigMap(config.getMetadata().getName())).thenReturn(config);
         MatchRule mapper = MatchRule.forIngress(NAME);
         mapper.setService(Collections.singletonList("matpool.dns"));
-        mapper.setConfig(ImmutableMap.of("modelMapping", matpool(100).getModelMapping()));
+        mapper.setConfig(ImmutableMap.of("modelMapping", matpool(100).getModelMapping(), "enableOnPathSuffix",
+            Arrays.asList("/chat/completions", "/responses")));
         bind(kube, "model-mapper.internal", mapper);
         current.setUpstreams(Arrays.asList(matpool(0), new AiUpstream("old", 100, null)));
         org.mockito.Mockito.clearInvocations(kube, forwarding);
