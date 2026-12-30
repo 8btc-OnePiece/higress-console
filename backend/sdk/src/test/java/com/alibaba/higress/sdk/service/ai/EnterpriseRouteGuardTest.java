@@ -71,7 +71,7 @@ class EnterpriseRouteGuardTest {
     private static final String SECOND = "ai-route-enterprise-jwt-second.internal";
 
     @Test
-    void onlyManagedMatpoolMappingsDefaultToBothProtocols() {
+    void onlyManagedMatpoolMappingsDefaultToChatResponsesAndMessages() {
         AiUpstream upstream = new AiUpstream();
         upstream.setModelMapping(Collections.singletonMap("*", "GPT-6.2-Sol"));
         Map<String, Object> config = new HashMap<>();
@@ -82,11 +82,31 @@ class EnterpriseRouteGuardTest {
         AiRouteServiceImpl.configureModelMapping(config, upstream, false);
         assertNull(config.get("enableOnPathSuffix"));
         AiRouteServiceImpl.configureModelMapping(config, upstream, true);
-        assertEquals(Arrays.asList("/chat/completions", "/responses"), config.get("enableOnPathSuffix"));
+        assertEquals(Arrays.asList("/chat/completions", "/responses", "/messages"), config.get("enableOnPathSuffix"));
         assertEquals(upstream.getModelMapping(), config.get("modelMapping"));
         config.put("enableOnPathSuffix", Collections.singletonList("/custom"));
         AiRouteServiceImpl.configureModelMapping(config, upstream, true);
         assertEquals(Collections.singletonList("/custom"), config.get("enableOnPathSuffix"));
+    }
+
+    @Test
+    void upgradesOnlyThePreviousManagedMatpoolDefault() {
+        AiUpstream upstream = new AiUpstream();
+        upstream.setProvider("matpool");
+        upstream.setModelMapping(Collections.singletonMap("*", "GPT-6.3-Astra"));
+        Map<String, Object> config = new HashMap<>();
+        List<String> previous = Arrays.asList("/chat/completions", "/responses");
+        config.put("enableOnPathSuffix", previous);
+        AiRouteServiceImpl.configureModelMapping(config, upstream, false);
+        assertEquals(previous, config.get("enableOnPathSuffix"));
+        upstream.setProvider("tuzi");
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        assertEquals(previous, config.get("enableOnPathSuffix"));
+        upstream.setProvider("matpool");
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        AiRouteServiceImpl.configureModelMapping(config, upstream, true);
+        assertEquals(Arrays.asList("/chat/completions", "/responses", "/messages"), config.get("enableOnPathSuffix"));
+        assertEquals(upstream.getModelMapping(), config.get("modelMapping"));
     }
 
     @Test

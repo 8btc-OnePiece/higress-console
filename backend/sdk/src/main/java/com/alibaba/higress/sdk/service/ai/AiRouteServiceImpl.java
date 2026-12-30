@@ -910,7 +910,11 @@ public class AiRouteServiceImpl implements AiRouteService {
     static void configureModelMapping(Map<String, Object> configurations, AiUpstream upstream, boolean enterprise) {
         configurations.put(ModelMapperConfig.MODEL_MAPPING, new HashMap<>(upstream.getModelMapping()));
         if (enterprise && "matpool".equals(upstream.getProvider())) {
-            configurations.putIfAbsent("enableOnPathSuffix", Arrays.asList("/chat/completions", "/responses"));
+            Object suffixes = configurations.get("enableOnPathSuffix");
+            // Upgrade only the exact default written by earlier console versions.
+            if (suffixes == null || Arrays.asList("/chat/completions", "/responses").equals(suffixes)) {
+                configurations.put("enableOnPathSuffix", Arrays.asList("/chat/completions", "/responses", "/messages"));
+            }
         }
     }
 
